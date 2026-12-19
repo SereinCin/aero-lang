@@ -463,14 +463,78 @@ fn format_bytes(bytes: i64) -> str
 fn timestamp() -> str
 ```
 
-### aero-toml
+### aero-toml（1.2.0）
+
+`parse_toml` 现在会解释 `[section]`，而且值带类型：字符串（转义解掉）、整数、
+浮点、布尔、数组。结果是一张扁平条目表，每条是 `(section, key, value, kind)`，
+顶层条目的 `section` 是空串。
 
 ```aero
+struct TomlDoc
+struct TomlEntry
 struct TomlValue
+
+fn parse_toml(s: str) -> TomlDoc
+
+fn toml_ok(d: &TomlDoc) -> bool
+fn toml_len(d: &TomlDoc) -> i64
+fn toml_section(d: &TomlDoc, i: i64) -> str
+fn toml_key(d: &TomlDoc, i: i64) -> str
+fn toml_value(d: &TomlDoc, i: i64) -> str
+fn toml_kind(d: &TomlDoc, i: i64) -> i64
+
+fn toml_get(d: &TomlDoc, section: str, key: str) -> str
+fn toml_get_any(d: &TomlDoc, key: str) -> str
+fn toml_has(d: &TomlDoc, section: str, key: str) -> bool
+fn toml_get_int(d: &TomlDoc, section: str, key: str) -> i64
+fn toml_get_float(d: &TomlDoc, section: str, key: str) -> f64
+fn toml_get_bool(d: &TomlDoc, section: str, key: str) -> bool
+
+fn toml_array_len(s: str) -> i64
+fn toml_array_at(s: str, idx: i64) -> str
+fn toml_array_str(s: str, idx: i64) -> str
+
+fn toml_value_kind(raw: str) -> i64
+fn toml_value_str(raw: str) -> str
 
 fn toml_parse_line(line: str) -> TomlValue
 fn toml_is_section(line: str) -> bool
 fn toml_is_comment(line: str) -> bool
+```
+
+`toml_kind` / `toml_value_kind` 返回 `TOML_STRING` / `TOML_INT` / `TOML_FLOAT` /
+`TOML_BOOL` / `TOML_ARRAY` / `TOML_UNKNOWN`。缺的键分别返回 `""` / `0` / `false`。
+`toml_get_any` 不看分段，按 key 找第一条。
+
+```aero
+let d = parse_toml(read_file("Cargo.toml"));
+print("%s\n", toml_get(&d, "package", "name"));
+print("%s\n", toml_get(&d, "package", "version"));
+let ports = toml_get(&d, "server", "ports");
+print("%lld 个端口\n", toml_array_len(ports));
+print("%s\n", toml_array_str(ports, 0));
+```
+
+支持的语法：
+
+- 基本字符串 `"..."`，转义认 `\" \\ \n \t \r \b \f \uXXXX`；字面量字符串 `'...'` 不转义。
+- 整数可带 `+` / `-` 和下划线，浮点认小数点和指数。
+- `true` / `false`、单层数组、行内 `#` 注释。
+- `[a.b]` 分段名原样保留；`[[items]]` 按同名分段处理，重复的段会出多条同 section 的条目。
+- 带引号的键（`"a key" = 1`）会被解掉引号。
+
+不支持，遇到就当普通文本或坏行：多行字符串、跨行数组、嵌套数组、内联表 `{ }`、
+日期时间。一行里既没有 `=` 也不是注释/分段时，`toml_ok` 记 `false`，但已经解出来的
+条目仍然保留。
+
+`toml_parse_line` / `toml_is_section` / `toml_is_comment` 签名没变，`toml_parse_line`
+现在也会解字符串转义，三个函数都先跳过行首空白。
+
+包自己的测试在 `core/aero-toml/tests`：
+
+```bash
+cd core/aero-toml/tests
+aero run .
 ```
 
 ---
