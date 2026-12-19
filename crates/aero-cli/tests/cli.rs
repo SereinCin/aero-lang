@@ -2291,6 +2291,25 @@ for (x in v) {
 }
 
 #[test]
+fn vec_of_mixed_struct_uses_padded_stride() {
+    // struct { bool, i32 } 按 ABI 是 8 字节，Vec 分配和扩容都要按 8 字节走。
+    // 之前按字段大小硬加得到 5，第二个元素会写越界，扩容还会截掉第一个元素的 i32。
+    let src = r#"
+struct Mixed { flag: bool, n: i32 }
+
+let v: Vec<Mixed> = Vec::new();
+v.push(Mixed { flag: true, n: 287454020 });
+v.push(Mixed { flag: false, n: 22 });
+print("len=%lld\n", v.len());
+print("a=%d/%lld\n", v.get(0).flag, v.get(0).n);
+print("b=%d/%lld\n", v.get(1).flag, v.get(1).n);
+"#;
+    let out = run_aero(src);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "len=2\na=1/287454020\nb=0/22\n");
+}
+
+#[test]
 fn for_user_intoiterator_protocol() {
     // A user type implements `IntoIterator` + `Iterator`; `for x in it` desugars to
     // `let mut it = it.into_iter(); loop { match it.next() { Some(x) => .., None => break } }`.
