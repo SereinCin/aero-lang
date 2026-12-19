@@ -1560,6 +1560,7 @@ fn cmd_cov(file: &str) -> u8 {
 
     let mut hits: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
     let mut total_stmts = 0usize;
+    let mut covered_stmts = 0usize;
     let user_max = source_lines.len() as u32;
     for line in cov_text.lines() {
         let mut it = line.split_whitespace();
@@ -1571,11 +1572,15 @@ fn cmd_cov(file: &str) -> u8 {
         if ln == 0 || ln > user_max {
             continue;
         }
+        // 同一行可能有多条语句，逐条计入分子分母；下面按行聚合展示。
         total_stmts += 1;
-        hits.insert(ln, cnt);
+        if cnt > 0 {
+            covered_stmts += 1;
+        }
+        *hits.entry(ln).or_insert(0) += cnt;
     }
 
-    let covered = hits.values().filter(|&&c| c > 0).count();
+    let covered = covered_stmts;
     let pct = if total_stmts == 0 {
         100.0
     } else {
