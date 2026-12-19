@@ -1,0 +1,173 @@
+// aero-json 的测试程序。
+//
+// 跑法（在 core/aero-json/tests 目录里）：
+//   aero run .
+// 或者编译成 exe 再跑：
+//   aero build . && ./target/aero/aero-json-tests.exe
+//
+// 断言失败会先打印一行 FAIL，然后 assert 中止，进程非 0 退出。
+
+fn expect_i64(got: i64, want: i64, what: str) {
+    if (got != want) {
+        print("FAIL %s: want %lld, got %lld\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_str(got: str, want: str, what: str) {
+    if (str_cmp(got, want) != 0) {
+        print("FAIL %s: want [%s], got [%s]\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_true(cond: bool, what: str) {
+    if (!cond) {
+        print("FAIL %s\n", what);
+        assert(false);
+    }
+}
+
+// 顶层对象、整数和字符串
+fn test_object() {
+    let d = parse_json("{\"id\": 42, \"name\": \"aero\"}");
+    expect_true(json_ok(&d), "object parses");
+    let root = json_root(&d);
+    expect_str(json_type_name(&d, root), "object", "root type");
+    expect_i64(json_len(&d, root), 2, "member count");
+    let id = json_get(&d, root, "id");
+    expect_i64(json_as_int(&d, id), 42, "id");
+    expect_str(json_type_name(&d, id), "number", "id type");
+    let name = json_get(&d, root, "name");
+    expect_str(json_as_str(&d, name), "aero", "name");
+    expect_i64(json_get(&d, root, "missing"), -1, "missing key");
+    expect_true(!json_has(&d, root, "missing"), "has() on missing key");
+}
+
+// 键顺序要按原文来，不能排序
+fn test_key_order() {
+    let d = parse_json("{\"b\": 1, \"a\": 2, \"c\": 3}");
+    expect_str(json_key(&d, 0, 0), "b", "key 0");
+    expect_str(json_key(&d, 0, 1), "a", "key 1");
+    expect_str(json_key(&d, 0, 2), "c", "key 2");
+}
+
+// 嵌套对象 + 数组 + 数组里的对象
+fn test_nested() {
+    let d = parse_json("{\"a\":{\"b\":[10,20,{\"c\":30}]}}");
+    expect_true(json_ok(&d), "nested parses");
+    let a = json_get(&d, 0, "a");
+    let b = json_get(&d, a, "b");
+    expect_str(json_type_name(&d, b), "array", "b type");
+    expect_i64(json_len(&d, b), 3, "array length");
+    expect_i64(json_as_int(&d, json_child(&d, b, 0)), 10, "b[0]");
+    expect_i64(json_as_int(&d, json_child(&d, b, 1)), 20, "b[1]");
+    let inner = json_child(&d, b, 2);
+    let c = json_get(&d, inner, "c");
+    expect_i64(json_as_int(&d, c), 30, "b[2].c");
+}
+
+// 字符串转义：\" \\ \n \t 和 \uXXXX
+fn test_string_escapes() {
+    let d = parse_json("{\"s\": \"line1\\nline2\\t\\\"quoted\\\" \\\\ \\u00e9\"}");
+    expect_true(json_ok(&d), "escaped string parses");
+    let s = json_get(&d, 0, "s");
+    expect_str(json_as_str(&d, s), "line1\nline2\t\"quoted\" \\ é", "escapes");
+}
+
+// 数字：负数、浮点、指数
+fn test_numbers() {
+    let d = parse_json("{\"neg\": -8, \"pi\": 3.25, \"exp\": 1e3}");
+    expect_true(json_ok(&d), "numbers parse");
+    expect_i64(json_as_int(&d, json_get(&d, 0, "neg")), -8, "negative int");
+    let pi = json_get(&d, 0, "pi");
+    expect_str(json_type_name(&d, pi), "number", "float type");
+    expect_true(json_as_float(&d, pi) > 3.24 && json_as_float(&d, pi) < 3.26, "float value");
+    // 浮点取整数部分
+    expect_i64(json_as_int(&d, pi), 3, "float truncated to int");
+    expect_str(json_raw(&d, pi), "3.25", "float raw text");
+    let exp = json_get(&d, 0, "exp");
+    expect_true(json_as_float(&d, exp) > 999.0 && json_as_float(&d, exp) < 1001.0, "exponent");
+}
+
+// null / true / false
+fn test_literals() {
+    let d = parse_json("{\"nil\": null, \"yes\": true, \"no\": false}");
+    expect_true(json_ok(&d), "literals parse");
+    let nil = json_get(&d, 0, "nil");
+    expect_true(json_is_null(&d, nil), "null");
+    expect_str(json_type_name(&d, nil), "null", "null type");
+    expect_true(json_as_bool(&d, json_get(&d, 0, "yes")), "true");
+    expect_true(!json_as_bool(&d, json_get(&d, 0, "no")), "false");
+}
+
+// 数组本身作为根
+fn test_root_array() {
+    let d = parse_json("[1, 2, 3]");
+    expect_true(json_ok(&d), "root array parses");
+    expect_str(json_type_name(&d, 0), "array", "root type");
+    expect_i64(json_len(&d, 0), 3, "root array length");
+    expect_i64(json_as_int(&d, json_child(&d, 0, 2)), 3, "root[2]");
+}
+
+// 空容器
+fn test_empty() {
+    let obj = parse_json("{}");
+    expect_true(json_ok(&obj), "empty object parses");
+    expect_i64(json_len(&obj, 0), 0, "empty object length");
+    let arr = parse_json("[ ]");
+    expect_true(json_ok(&arr), "empty array parses");
+    expect_i64(json_len(&arr, 0), 0, "empty array length");
+}
+
+// 坏输入不能崩，ok 要是 false
+fn test_invalid() {
+    let cases = ["{", "{\"a\": }", "[1, 2", "{\"a\" 1}", "nope", "{} trailing", ""];
+    let i = 0;
+    while (i < 7) {
+        let d = parse_json(cases[i]);
+        if (json_ok(&d)) {
+            print("FAIL invalid input accepted: [%s]\n", cases[i]);
+            assert(false);
+        }
+        i = i + 1;
+    }
+    // 解析失败时 root 是 -1，访问不会越界
+    let bad = parse_json("{");
+    expect_i64(json_root(&bad), -1, "failed root");
+    expect_str(json_type_name(&bad, json_root(&bad)), "invalid", "failed type");
+}
+
+// 空白、深一点的嵌套
+fn test_whitespace_and_depth() {
+    let d = parse_json("  { \"a\" : [ 1 , { \"b\" : null } ] }  ");
+    expect_true(json_ok(&d), "whitespace parses");
+    let a = json_get(&d, 0, "a");
+    expect_i64(json_len(&d, a), 2, "a length");
+    let o = json_child(&d, a, 1);
+    expect_true(json_is_null(&d, json_get(&d, o, "b")), "nested null");
+}
+
+// 旧接口：按 key 取顶层成员
+fn test_legacy_helpers() {
+    expect_i64(json_get_int("{\"x\": 5}", "x"), 5, "json_get_int");
+    expect_str(json_get_str("{\"y\": \"z\"}", "y"), "z", "json_get_str");
+    expect_i64(json_get_int("{\"x\": \"no\"}", "x"), 0, "non-number returns 0");
+    expect_i64(json_get_int("not json", "x"), 0, "bad json returns 0");
+    // 旧实现是全文扫，会把内层的 id 也扫出来；现在只认顶层
+    expect_i64(json_get_int("{\"other\": {\"id\": 1}, \"id\": 7}", "id"), 7, "top-level only");
+    expect_str(json_number(123), "123", "json_number");
+}
+
+test_object();
+test_key_order();
+test_nested();
+test_string_escapes();
+test_numbers();
+test_literals();
+test_root_array();
+test_empty();
+test_invalid();
+test_whitespace_and_depth();
+test_legacy_helpers();
+print("aero-json tests passed\n");
