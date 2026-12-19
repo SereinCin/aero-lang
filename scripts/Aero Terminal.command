@@ -4,7 +4,7 @@
 export AERO_HOME="$HOME/.aero"
 export PATH="$AERO_HOME/bin:$PATH"
 echo
-echo "  Aero 1.2.6 — Aero Programming Language"
+echo "  Aero $("$AERO_HOME/bin/aero" --version 2>/dev/null | cut -d' ' -f2) — Aero Programming Language"
 echo "  Type \"aero --help\" for usage."
 echo
 cd "$HOME"

@@ -52,7 +52,7 @@ Aero 现在能做的事很窄：**把一段数值代码变成很小的原生库�
 
 ## Install
 
-**Windows** — 下 `aero-v1.2.5-windows-x86_64.zip`，解压，双击 `install.bat`，
+**Windows** — 下 `aero-v1.2.6-windows-x86_64.zip`，解压，双击 `install.bat`，
 然后**新开一个** cmd 窗口：
 
 ```console
