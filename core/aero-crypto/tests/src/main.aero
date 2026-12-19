@@ -1,0 +1,108 @@
+// aero-crypto 的测试程序。
+//
+// 跑法（在 core/aero-crypto/tests 目录里）：
+//   aero run .
+// 或者编译成 exe 再跑：
+//   aero build . && ./target/aero/aero-crypto-tests.exe
+//
+// 需要 OpenSSL（libssl / libcrypto），Aero.toml 里已经写了 [link] libs。
+//
+// 断言失败会先打印一行 FAIL，然后 assert 中止，进程非 0 退出。
+
+fn expect_str(got: str, want: str, what: str) {
+    if (str_cmp(got, want) != 0) {
+        print("FAIL %s: want [%s], got [%s]\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_i64(got: i64, want: i64, what: str) {
+    if (got != want) {
+        print("FAIL %s: want %lld, got %lld\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_true(cond: bool, what: str) {
+    if (!cond) {
+        print("FAIL %s\n", what);
+        assert(false);
+    }
+}
+
+// NIST 的几条标准向量，sha256 和 sha256_hash 都要对
+fn test_sha256_vectors() {
+    expect_str(
+        sha256("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "sha256 abc"
+    );
+    expect_str(
+        sha256(""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sha256 empty"
+    );
+    expect_str(
+        sha256("a"),
+        "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+        "sha256 a"
+    );
+    expect_str(
+        sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        "sha256 long vector"
+    );
+    expect_str(
+        sha256("The quick brown fox jumps over the lazy dog"),
+        "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592",
+        "sha256 fox"
+    );
+    // 别名和主函数必须是同一个结果
+    expect_str(sha256_hash("abc"), sha256("abc"), "sha256 alias");
+}
+
+// UTF-8 按字节算，不是按字符算
+fn test_sha256_utf8() {
+    expect_str(
+        sha256("名字"),
+        "6773310492a96fcf96035a33dc957b7f552d26dd6630bc2c14189d2e6aa723ee",
+        "sha256 utf8"
+    );
+}
+
+// hex_encode：字段长度由调用方给，只编码前 len 个字节
+fn test_hex_encode() {
+    expect_str(hex_encode("ABC", 3), "414243", "hex ABC");
+    expect_str(hex_encode("abc", 3), "616263", "hex abc");
+    expect_str(hex_encode("hello", 0), "", "hex len 0");
+    expect_str(hex_encode("hello", 2), "6865", "hex first two bytes");
+    // 0x00-0x0f 的高半字节要补 0，不能只出一个字符
+    expect_str(hex_encode("\t", 1), "09", "hex single digit padded");
+}
+
+// 错误路径：长度不同或者内容不同都必须返回 false
+fn test_constant_time_eq_errors() {
+    expect_true(constant_time_eq("abc", "abc"), "equal strings");
+    expect_true(!constant_time_eq("abc", "abd"), "same length different bytes");
+    expect_true(!constant_time_eq("abc", "ab"), "shorter other side");
+    expect_true(!constant_time_eq("", "a"), "empty vs non-empty");
+    expect_true(constant_time_eq("", ""), "two empty strings");
+    // 前缀相同、长度不同，不能只看前面就放过去
+    expect_true(!constant_time_eq("token", "token-x"), "prefix plus extra");
+}
+
+// xor 的入口和往返：同一个 key 再来一次就还原。
+// 这里用能保证异或结果不为 0 的 key，否则中间串会被 NUL 截断（包注释里写了）。
+fn test_xor() {
+    expect_str(xor_obfuscate(xor_obfuscate("hello", "k"), "k"), "hello", "xor round trip");
+    // 空 key 不参与异或，原样返回
+    expect_str(xor_obfuscate("hello", ""), "hello", "xor empty key");
+    expect_str(xor_obfuscate("", "key"), "", "xor empty data");
+}
+
+test_sha256_vectors();
+test_sha256_utf8();
+test_hex_encode();
+test_constant_time_eq_errors();
+test_xor();
+print("aero-crypto tests passed\n");
