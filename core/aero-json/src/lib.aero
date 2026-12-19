@@ -1,131 +1,577 @@
 // aero-json
-// Hand-rolled JSON parser. No regex, no dependencies.
-// Does the job for flat key-value lookups. Nested objects/arrays
-// will need a proper recursive descent when we get to it.
+// 手写的 JSON 解析器，不依赖正则，也不依赖外部库。
+//
+// 为什么不直接返回一棵递归的树：1.2.x 的结构体字段在 lowering 时还不认识
+// 自己，写不了 `struct JsonValue { kids: Vec<JsonValue> }` 这种自引用。
+// 所以这里用一张扁平的节点表：JsonDoc 持有所有节点，节点之间用下标串起来。
+// 数组 / 对象的子节点是一条 next_sibling 链，键名挂在子节点自己的 key 上。
+//
+// 用法：
+//   let doc = parse_json("{\"id\": 42}");
+//   let id = json_get(&doc, json_root(&doc), "id");
+//   print("%lld\n", json_as_int(&doc, id));
+//
+// 支持的语法：null / true / false / 整数 / 浮点 / 字符串（含 \" \\ \/ \b \f
+// \n \r \t \uXXXX）/ 数组 / 对象。不支持：代理对、注释、单引号、尾逗号。
 
-struct JsonValue {
-    is_null: bool,
-    bool_val: bool,
+// 浮点数字面量交给 libc 的 atof 转，免得自己写一遍指数处理。
+extern "C" fn atof(s: str) -> f64;
+
+// 节点类型。JSON_INVALID 只在解析失败或下标越界时出现。
+const JSON_NULL: i64 = 0;
+const JSON_BOOL: i64 = 1;
+const JSON_INT: i64 = 2;
+const JSON_FLOAT: i64 = 3;
+const JSON_STRING: i64 = 4;
+const JSON_ARRAY: i64 = 5;
+const JSON_OBJECT: i64 = 6;
+const JSON_INVALID: i64 = 7;
+
+// 一个 JSON 值就是一个节点。字符串值放在 str_val 里；数字的原文也放 str_val，
+// 方便用户自己再做一次转换。
+//
+// 注意：字段全是 8 字节。编译器算 Vec 元素步长时只把字段大小相加，不补对齐
+// padding，所以这里不能出现 bool / i32 这类字段，否则 Vec 的步长会比 LLVM 认为
+// 的小，push 几下就踩坏堆。bool 用 i64 的 0/1 表示。
+struct JsonNode {
+    kind: i64,
+    bool_val: i64,
     int_val: i64,
+    float_val: f64,
     str_val: str,
-    raw: str, // keep the original slice around for arrays/objects later
+    key: str, // 作为对象成员时的键名；数组元素和根节点是空串
+    first_child: i64, // 第一个子节点下标，没有就是 -1
+    next_sibling: i64, // 下一个兄弟节点下标，没有就是 -1
+    child_count: i64,
 }
 
-// Stub. Real recursive parsing lands once the AST supports it.
-fn parse_json(s: str) -> JsonValue {
-    return JsonValue {
-        is_null: true,
-        bool_val: false,
-        int_val: 0,
-        str_val: "",
-        raw: s,
+// 整份文档。src 是调用方传进来的原串，buf 是它的可索引副本，pos/n 是扫描位置。
+struct JsonDoc {
+    src: str,
+    buf: String,
+    pos: i64,
+    n: i64,
+    ok: bool,
+    nodes: Vec<JsonNode>,
+}
+
+// 解析入口。解析成功 ok=true；失败时 ok=false，nodes 里可能留着半棵树。
+fn parse_json(s: str) -> JsonDoc {
+    let d = JsonDoc {
+        src: s,
+        buf: String::from(s),
+        pos: 0,
+        n: len(s),
+        ok: false,
+        nodes: Vec::new(),
     };
+    let root = jp_parse_value(&mut d);
+    jp_skip_ws(&mut d);
+    // 根节点有效，并且整段输入都吃完了，才算成功
+    if ((root >= 0) && (d.pos >= d.n)) {
+        d.ok = true;
+    }
+    return d;
 }
 
-// Scan for `"key": <number>` in a JSON string. Returns 0 if not found.
-fn json_get_int(s: str, key: str) -> i64 {
-    let src = String::from(s);
-    let q = String::from(key);
-    let sl = src.len();
-    let ql = q.len();
-    let i = 0;
-    while (i < sl) {
-        if (src.at(i) == 34) {
-            let j = i + 1;
-            let match_key = true;
-            while ((j - i - 1 < ql) && (j < sl)) {
-                if (src.at(j) != q.at(j - i - 1)) {
-                    match_key = false;
-                    break;
-                }
-                j = j + 1;
-            }
-            if (match_key && (j < sl) && (src.at(j) == 34)) {
-                let k = j + 1;
-                // skip anything before the colon
-                while ((k < sl) && (src.at(k) != 58)) {
-                    k = k + 1;
-                }
-                k = k + 1;
-                // ... and anything between colon and the value
-                while ((k < sl) && (src.at(k) == 32)) {
-                    k = k + 1;
-                }
-                // parse the number. negative sign first, then accumulate digits.
-                let neg = false;
-                if ((k < sl) && (src.at(k) == 45)) {
-                    neg = true;
-                    k = k + 1;
-                }
-                let n: i64 = 0;
-                while ((k < sl) && (src.at(k) >= 48) && (src.at(k) <= 57)) {
-                    n = n * 10 + (src.at(k) - 48);
-                    k = k + 1;
-                }
-                if (neg) {
-                    return 0 - n;
-                }
-                return n;
-            }
-            i = j;
+// ---- 扫描辅助 ----
+
+fn jp_skip_ws(d: &mut JsonDoc) {
+    let done = false;
+    while (!done && (d.pos < d.n)) {
+        let c = d.buf.at(d.pos);
+        if ((c == 32) || (c == 9) || (c == 10) || (c == 13)) {
+            d.pos = d.pos + 1;
+        } else {
+            done = true;
         }
-        i = i + 1;
+    }
+}
+
+fn jp_new_node(d: &mut JsonDoc, kind: i64) -> i64 {
+    let nd = JsonNode {
+        kind: kind,
+        bool_val: 0,
+        int_val: 0,
+        float_val: 0.0,
+        str_val: "",
+        key: "",
+        first_child: -1,
+        next_sibling: -1,
+        child_count: 0,
+    };
+    d.nodes.push(nd);
+    return d.nodes.len() - 1;
+}
+
+// 改一个已经建好的节点。Vec::get 拿到的是副本，改完要 set 回去。
+fn jp_patch_key(d: &mut JsonDoc, idx: i64, key: str) {
+    let nd = d.nodes.get(idx);
+    nd.key = key;
+    d.nodes.set(idx, nd);
+}
+
+fn jp_patch_first(d: &mut JsonDoc, idx: i64, first: i64, count: i64) {
+    let nd = d.nodes.get(idx);
+    nd.first_child = first;
+    nd.child_count = count;
+    d.nodes.set(idx, nd);
+}
+
+fn jp_link(d: &mut JsonDoc, prev: i64, next: i64) {
+    let pn = d.nodes.get(prev);
+    pn.next_sibling = next;
+    d.nodes.set(prev, pn);
+}
+
+fn jp_hex_val(c: i64) -> i64 {
+    if ((c >= 48) && (c <= 57)) {
+        return c - 48;
+    }
+    if ((c >= 97) && (c <= 102)) {
+        return c - 87;
+    }
+    if ((c >= 65) && (c <= 70)) {
+        return c - 55;
+    }
+    return -1;
+}
+
+// ---- 递归下降 ----
+
+fn jp_parse_value(d: &mut JsonDoc) -> i64 {
+    jp_skip_ws(d);
+    if (d.pos >= d.n) {
+        return -1;
+    }
+    let c = d.buf.at(d.pos);
+    if (c == 123) {
+        return jp_parse_object(d);
+    }
+    if (c == 91) {
+        return jp_parse_array(d);
+    }
+    if (c == 34) {
+        let idx = jp_new_node(d, JSON_STRING);
+        let s = jp_parse_string(d);
+        let nd = d.nodes.get(idx);
+        nd.str_val = s;
+        d.nodes.set(idx, nd);
+        return idx;
+    }
+    if (c == 116) {
+        if (jp_match_word(d, "true")) {
+            let idx = jp_new_node(d, JSON_BOOL);
+            let nd = d.nodes.get(idx);
+            nd.bool_val = 1;
+            d.nodes.set(idx, nd);
+            return idx;
+        }
+        return -1;
+    }
+    if (c == 102) {
+        if (jp_match_word(d, "false")) {
+            return jp_new_node(d, JSON_BOOL);
+        }
+        return -1;
+    }
+    if (c == 110) {
+        if (jp_match_word(d, "null")) {
+            return jp_new_node(d, JSON_NULL);
+        }
+        return -1;
+    }
+    return jp_parse_number(d);
+}
+
+fn jp_match_word(d: &mut JsonDoc, word: str) -> bool {
+    let wl = len(word);
+    if (d.pos + wl > d.n) {
+        return false;
+    }
+    if (str_cmp(substr(d.src, d.pos, d.pos + wl), word) != 0) {
+        return false;
+    }
+    d.pos = d.pos + wl;
+    return true;
+}
+
+fn jp_parse_number(d: &mut JsonDoc) -> i64 {
+    let start = d.pos;
+    if (d.buf.at(d.pos) == 45) {
+        d.pos = d.pos + 1;
+    }
+    let is_float = false;
+    let done = false;
+    while (!done && (d.pos < d.n)) {
+        let c = d.buf.at(d.pos);
+        if ((c >= 48) && (c <= 57)) {
+            d.pos = d.pos + 1;
+        } else if ((c == 46) || (c == 101) || (c == 69)) {
+            // . 和 e/E 出现就按浮点处理
+            is_float = true;
+            d.pos = d.pos + 1;
+        } else if ((is_float) && ((c == 43) || (c == 45))) {
+            // 指数部分的正负号
+            d.pos = d.pos + 1;
+        } else {
+            done = true;
+        }
+    }
+    if (d.pos <= start) {
+        return -1;
+    }
+    let text = substr(d.src, start, d.pos);
+    if (is_float) {
+        let idx = jp_new_node(d, JSON_FLOAT);
+        let nd = d.nodes.get(idx);
+        nd.float_val = atof(text);
+        nd.int_val = str_to_int(text);
+        nd.str_val = text;
+        d.nodes.set(idx, nd);
+        return idx;
+    }
+    let idx = jp_new_node(d, JSON_INT);
+    let nd = d.nodes.get(idx);
+    nd.int_val = str_to_int(text);
+    nd.str_val = text;
+    d.nodes.set(idx, nd);
+    return idx;
+}
+
+// 当前位置必须是开引号。转义在这里就地处理，\u 只按 BMP 编成 UTF-8，
+// 代理对不合并（极少见，先记在文档的限制里）。
+fn jp_parse_string(d: &mut JsonDoc) -> str {
+    if ((d.pos >= d.n) || (d.buf.at(d.pos) != 34)) {
+        return "";
+    }
+    d.pos = d.pos + 1;
+    let sb = String::new();
+    let done = false;
+    while (!done && (d.pos < d.n)) {
+        let c = d.buf.at(d.pos);
+        if (c == 34) {
+            d.pos = d.pos + 1;
+            done = true;
+        } else if (c == 92) {
+            d.pos = d.pos + 1;
+            if (d.pos < d.n) {
+                let e = d.buf.at(d.pos);
+                d.pos = d.pos + 1;
+                if (e == 110) {
+                    sb.push(10);
+                } else if (e == 116) {
+                    sb.push(9);
+                } else if (e == 114) {
+                    sb.push(13);
+                } else if (e == 98) {
+                    sb.push(8);
+                } else if (e == 102) {
+                    sb.push(12);
+                } else if (e == 117) {
+                    let cp = 0;
+                    let k = 0;
+                    while ((k < 4) && (d.pos < d.n)) {
+                        let hv = jp_hex_val(d.buf.at(d.pos));
+                        if (hv < 0) {
+                            k = 4;
+                        } else {
+                            cp = cp * 16 + hv;
+                            d.pos = d.pos + 1;
+                            k = k + 1;
+                        }
+                    }
+                    if (cp < 128) {
+                        sb.push(cp);
+                    } else if (cp < 2048) {
+                        sb.push(192 + cp / 64);
+                        sb.push(128 + cp % 64);
+                    } else {
+                        sb.push(224 + cp / 4096);
+                        sb.push(128 + (cp / 64) % 64);
+                        sb.push(128 + cp % 64);
+                    }
+                } else {
+                    // \" \\ \/ 以及不认识的转义，都按转义后的字符收下
+                    sb.push(e);
+                }
+            } else {
+                done = true;
+            }
+        } else {
+            sb.push(c);
+            d.pos = d.pos + 1;
+        }
+    }
+    return format("%s", sb.data());
+}
+
+fn jp_parse_array(d: &mut JsonDoc) -> i64 {
+    let idx = jp_new_node(d, JSON_ARRAY);
+    d.pos = d.pos + 1; // [
+    let first = -1;
+    let last = -1;
+    let count = 0;
+    let done = false;
+    jp_skip_ws(d);
+    if ((d.pos < d.n) && (d.buf.at(d.pos) == 93)) {
+        d.pos = d.pos + 1;
+        done = true;
+    }
+    while (!done) {
+        let child = jp_parse_value(d);
+        if (child < 0) {
+            return -1;
+        }
+        if (first < 0) {
+            first = child;
+        } else {
+            jp_link(d, last, child);
+        }
+        last = child;
+        count = count + 1;
+        jp_skip_ws(d);
+        if ((d.pos < d.n) && (d.buf.at(d.pos) == 44)) {
+            d.pos = d.pos + 1;
+        } else if ((d.pos < d.n) && (d.buf.at(d.pos) == 93)) {
+            d.pos = d.pos + 1;
+            done = true;
+        } else {
+            return -1;
+        }
+    }
+    jp_patch_first(d, idx, first, count);
+    return idx;
+}
+
+fn jp_parse_object(d: &mut JsonDoc) -> i64 {
+    let idx = jp_new_node(d, JSON_OBJECT);
+    d.pos = d.pos + 1; // {
+    let first = -1;
+    let last = -1;
+    let count = 0;
+    let done = false;
+    jp_skip_ws(d);
+    if ((d.pos < d.n) && (d.buf.at(d.pos) == 125)) {
+        d.pos = d.pos + 1;
+        done = true;
+    }
+    while (!done) {
+        jp_skip_ws(d);
+        if ((d.pos >= d.n) || (d.buf.at(d.pos) != 34)) {
+            return -1;
+        }
+        let key = jp_parse_string(d);
+        jp_skip_ws(d);
+        if ((d.pos >= d.n) || (d.buf.at(d.pos) != 58)) {
+            return -1;
+        }
+        d.pos = d.pos + 1; // :
+        let child = jp_parse_value(d);
+        if (child < 0) {
+            return -1;
+        }
+        jp_patch_key(d, child, key);
+        if (first < 0) {
+            first = child;
+        } else {
+            jp_link(d, last, child);
+        }
+        last = child;
+        count = count + 1;
+        jp_skip_ws(d);
+        if ((d.pos < d.n) && (d.buf.at(d.pos) == 44)) {
+            d.pos = d.pos + 1;
+        } else if ((d.pos < d.n) && (d.buf.at(d.pos) == 125)) {
+            d.pos = d.pos + 1;
+            done = true;
+        } else {
+            return -1;
+        }
+    }
+    jp_patch_first(d, idx, first, count);
+    return idx;
+}
+
+// ---- 取值 ----
+
+fn json_ok(d: &JsonDoc) -> bool {
+    return d.ok;
+}
+
+// 根节点下标。解析失败返回 -1。
+fn json_root(d: &JsonDoc) -> i64 {
+    if (!d.ok || d.nodes.is_empty()) {
+        return -1;
     }
     return 0;
 }
 
-// Same idea, but for string values. Looks for `"key": "value"`.
-fn json_get_str(s: str, key: str) -> str {
-    let src = String::from(s);
-    let q = String::from(key);
-    let sl = src.len();
-    let ql = q.len();
-    let i = 0;
-    while (i < sl) {
-        if (src.at(i) == 34) {
-            let j = i + 1;
-            let match_key = true;
-            while ((j - i - 1 < ql) && (j < sl)) {
-                if (src.at(j) != q.at(j - i - 1)) {
-                    match_key = false;
-                    break;
-                }
-                j = j + 1;
-            }
-            if (match_key && (j < sl) && (src.at(j) == 34)) {
-                let k = j + 1;
-                while ((k < sl) && (src.at(k) != 58)) {
-                    k = k + 1;
-                }
-                k = k + 1;
-                while ((k < sl) && (src.at(k) == 32)) {
-                    k = k + 1;
-                }
-                if ((k < sl) && (src.at(k) == 34)) {
-                    k = k + 1;
-                    let str_start = k;
-                    let str_end = k;
-                    while ((k < sl) && (src.at(k) != 34)) {
-                        k = k + 1;
-                    }
-                    str_end = k;
-                    let result = "";
-                    let p = str_start;
-                    while (p < str_end) {
-                        result = result + format("%c", src.at(p));
-                        p = p + 1;
-                    }
-                    return result;
-                }
-            }
-            i = j;
-        }
-        i = i + 1;
+fn json_kind(d: &JsonDoc, idx: i64) -> i64 {
+    if ((idx < 0) || (idx >= d.nodes.len())) {
+        return JSON_INVALID;
     }
-    return "";
+    return d.nodes.get(idx).kind;
 }
 
-// int64 -> JSON number string.
+fn json_type_name(d: &JsonDoc, idx: i64) -> str {
+    let k = json_kind(d, idx);
+    if (k == JSON_NULL) {
+        return "null";
+    }
+    if (k == JSON_BOOL) {
+        return "boolean";
+    }
+    if ((k == JSON_INT) || (k == JSON_FLOAT)) {
+        return "number";
+    }
+    if (k == JSON_STRING) {
+        return "string";
+    }
+    if (k == JSON_ARRAY) {
+        return "array";
+    }
+    if (k == JSON_OBJECT) {
+        return "object";
+    }
+    return "invalid";
+}
+
+fn json_is_null(d: &JsonDoc, idx: i64) -> bool {
+    return json_kind(d, idx) == JSON_NULL;
+}
+
+fn json_as_bool(d: &JsonDoc, idx: i64) -> bool {
+    if (json_kind(d, idx) != JSON_BOOL) {
+        return false;
+    }
+    return d.nodes.get(idx).bool_val != 0;
+}
+
+fn json_as_int(d: &JsonDoc, idx: i64) -> i64 {
+    let k = json_kind(d, idx);
+    if ((k != JSON_INT) && (k != JSON_FLOAT)) {
+        return 0;
+    }
+    return d.nodes.get(idx).int_val;
+}
+
+fn json_as_float(d: &JsonDoc, idx: i64) -> f64 {
+    let k = json_kind(d, idx);
+    if (k == JSON_FLOAT) {
+        return d.nodes.get(idx).float_val;
+    }
+    if (k == JSON_INT) {
+        return int_to_f64(d.nodes.get(idx).int_val);
+    }
+    return 0.0;
+}
+
+fn json_as_str(d: &JsonDoc, idx: i64) -> str {
+    if (json_kind(d, idx) != JSON_STRING) {
+        return "";
+    }
+    return d.nodes.get(idx).str_val;
+}
+
+// 数字的原文切片，比如 "3.14e2"。不是数字就返回空串。
+fn json_raw(d: &JsonDoc, idx: i64) -> str {
+    let k = json_kind(d, idx);
+    if ((k != JSON_INT) && (k != JSON_FLOAT)) {
+        return "";
+    }
+    return d.nodes.get(idx).str_val;
+}
+
+// 数组元素个数 / 对象成员个数。别的类型返回 0。
+fn json_len(d: &JsonDoc, idx: i64) -> i64 {
+    let k = json_kind(d, idx);
+    if ((k != JSON_ARRAY) && (k != JSON_OBJECT)) {
+        return 0;
+    }
+    return d.nodes.get(idx).child_count;
+}
+
+// 第 i 个子节点的下标；越界返回 -1。
+fn json_child(d: &JsonDoc, idx: i64, i: i64) -> i64 {
+    let n = json_len(d, idx);
+    if ((i < 0) || (i >= n)) {
+        return -1;
+    }
+    let node = d.nodes.get(idx).first_child;
+    let k = 0;
+    while (k < i) {
+        if (node < 0) {
+            return -1;
+        }
+        node = d.nodes.get(node).next_sibling;
+        k = k + 1;
+    }
+    return node;
+}
+
+// 第 i 个成员对象的键名。
+fn json_key(d: &JsonDoc, idx: i64, i: i64) -> str {
+    let child = json_child(d, idx, i);
+    if (child < 0) {
+        return "";
+    }
+    return d.nodes.get(child).key;
+}
+
+// 按 key 找对象成员，返回子节点下标；找不到返回 -1。
+fn json_get(d: &JsonDoc, idx: i64, key: str) -> i64 {
+    if (json_kind(d, idx) != JSON_OBJECT) {
+        return -1;
+    }
+    let n = json_len(d, idx);
+    let i = 0;
+    let node = d.nodes.get(idx).first_child;
+    while (i < n) {
+        if (node < 0) {
+            return -1;
+        }
+        if (str_cmp(d.nodes.get(node).key, key) == 0) {
+            return node;
+        }
+        node = d.nodes.get(node).next_sibling;
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn json_has(d: &JsonDoc, idx: i64, key: str) -> bool {
+    return json_get(d, idx, key) >= 0;
+}
+
+// ---- 兼容旧接口 ----
+// 旧版是按文本扫 `"key": 值`，现在改成先解析再取，匹配的是真正的顶层成员。
+
+fn json_get_int(s: str, key: str) -> i64 {
+    let d = parse_json(s);
+    if (!d.ok) {
+        return 0;
+    }
+    let idx = json_get(&d, 0, key);
+    if (idx < 0) {
+        return 0;
+    }
+    return json_as_int(&d, idx);
+}
+
+fn json_get_str(s: str, key: str) -> str {
+    let d = parse_json(s);
+    if (!d.ok) {
+        return "";
+    }
+    let idx = json_get(&d, 0, key);
+    if (idx < 0) {
+        return "";
+    }
+    return json_as_str(&d, idx);
+}
+
+// int64 -> JSON 数字字符串。
 fn json_number(n: i64) -> str {
     return int_to_str(n);
 }
