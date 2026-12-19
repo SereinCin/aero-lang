@@ -85,6 +85,20 @@ cargo build --release
 ./target/release/aero run examples/hello.aero
 ```
 
+**Linux, end to end** — install the binary you just built, then check the three
+commands a new user hits first:
+
+```bash
+cargo build --release
+scripts/install_linux.sh --binary target/release/aero   # into ~/.aero, adds PATH
+scripts/smoke_linux.sh                                  # --version, run, build
+```
+
+`smoke_linux.sh` also takes `--package aero-v1.2.6-linux-x86_64.tar.gz` to test
+a release tarball instead of a local build. It needs gcc and binutils: `aero run`
+and `aero build` both finish by driving gcc, while LLVM 22 is already inside the
+`aero` binary.
+
 ## What works
 
 | | |
