@@ -1,0 +1,85 @@
+// aero-http 的测试程序。需要一个本地服务器，地址从环境变量拿。
+//
+// 跑法（在 core/aero-http/tests 目录里）：
+//   python3 server.py 18099 &
+//   AERO_HTTP_TEST_PORT=18099 aero run .
+// 或者编译成 exe 再跑：
+//   python3 server.py 18099 &
+//   AERO_HTTP_TEST_PORT=18099 aero build . && ./target/aero/aero-http-tests.exe
+//
+// server.py 用 0 当端口时会打印实际端口，照着填进 AERO_HTTP_TEST_PORT 就行。
+
+fn expect_i64(got: i64, want: i64, what: str) {
+    if (got != want) {
+        print("FAIL %s: want %lld, got %lld\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_str(got: str, want: str, what: str) {
+    if (str_cmp(got, want) != 0) {
+        print("FAIL %s: want [%s], got [%s]\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_true(cond: bool, what: str) {
+    if (!cond) {
+        print("FAIL %s\n", what);
+        assert(false);
+    }
+}
+
+fn test_port() -> i64 {
+    let p = str_to_int(get_env("AERO_HTTP_TEST_PORT"));
+    if (p <= 0) {
+        print("AERO_HTTP_TEST_PORT is not set; start tests/server.py first\n");
+        assert(false);
+    }
+    return p;
+}
+
+fn base_url() -> str {
+    return format("http://127.0.0.1:%lld", test_port());
+}
+
+// GET 能拿到 body，而且同一个响应可以连续取值（取值函数改成借用了）
+fn test_get_body() {
+    let resp = http_get(format("%s/hello", base_url()));
+    expect_true(http_ok(&resp), "GET /hello transport ok");
+    let body = http_body(&resp);
+    expect_str(body, "hello from aero\n", "GET /hello body");
+    // 再取一次，确认 http_body 不会把 resp 移走
+    expect_str(http_body(&resp), body, "GET /hello body twice");
+    expect_str(http_error(&resp), "", "GET /hello has no error");
+}
+
+// 404 也算请求成功，body 照样要读到
+fn test_404_body() {
+    let resp = http_get(format("%s/nope", base_url()));
+    expect_true(http_ok(&resp), "404 transport ok");
+    expect_str(http_body(&resp), "not found\n", "404 body");
+}
+
+// POST 的请求体要被服务器收到，回显再读回来
+fn test_post_echo() {
+    let payload = "{\"name\":\"aero\",\"ids\":[1,2,3]}";
+    let resp = http_post(format("%s/echo", base_url()), payload);
+    expect_true(http_ok(&resp), "POST /echo transport ok");
+    expect_str(http_body(&resp), payload, "POST /echo body");
+}
+
+// 连不上的时候 ok=false，错误信息有内容，body 是空串
+fn test_connect_failure() {
+    let resp = http_get("http://127.0.0.1:1/");
+    expect_true(!http_ok(&resp), "connect failure reports ok=false");
+    expect_str(http_body(&resp), "", "failed request has empty body");
+    expect_true(len(http_error(&resp)) > 0, "connect failure has an error message");
+    print("connect error was: %s\n", http_error(&resp));
+}
+
+test_get_body();
+test_404_body();
+test_post_echo();
+test_connect_failure();
+print("aero-http tests passed\n");
