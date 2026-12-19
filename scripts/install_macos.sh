@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Aero 1.2.6 — macOS installer
+# Aero — macOS installer
 #
 # Installs the aero compiler to ~/.aero, adds it to PATH, and creates
 # "Aero Terminal.command" — a double-clickable launcher in ~/Applications
@@ -44,7 +44,6 @@ fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
-echo "Installing Aero 1.2.6 to ${PREFIX} ..."
 mkdir -p "${PREFIX}/bin"
 
 if [ -f "${HERE}/bin/aero" ]; then
@@ -54,6 +53,10 @@ else
     echo "Build it first:  cargo build --release  (in the source tree)"
     exit 1
 fi
+
+# 版本号以装进去的二进制为准，脚本里不再写死。
+VERSION="$("${PREFIX}/bin/aero" --version 2>/dev/null | awk '{ print $2 }')"
+echo "Installing Aero ${VERSION:-unknown} to ${PREFIX} ..."
 
 if [ -d "${HERE}/plugins" ]; then
     cp -r "${HERE}/plugins" "${PREFIX}/plugins"
@@ -68,7 +71,7 @@ cat > "${HOME}/Applications/Aero Terminal.command" <<'EOF'
 export AERO_HOME="$HOME/.aero"
 export PATH="$AERO_HOME/bin:$PATH"
 echo
-echo "  Aero 1.2.6 — Aero Programming Language"
+echo "  Aero $("$AERO_HOME/bin/aero" --version 2>/dev/null | cut -d' ' -f2) — Aero Programming Language"
 echo "  Type \"aero --help\" for usage."
 echo
 cd "$HOME"

@@ -1,4 +1,4 @@
-# Aero 1.2.6 verify.ps1
+# Aero verify.ps1
 # 无参数运行 → 输出 PASS/FAIL → 全绿 exit 0，任一失败 exit 1
 # 约束：不依赖网络；单次运行 < 3 分钟；临时文件写到 $env:TEMP
 
@@ -135,8 +135,9 @@ Assert "P0-7" "包内裸 aero run / aero test 可用" ($bareRunOk -and $bareTest
 # —————————————————————————————————————
 $cliVer = (& $aero --version 2>&1).Trim()
 $tomlVer = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"').Matches.Groups[1].Value
-$majorMinor = "1.2.6"
-Assert "P0-8" "CLI / Cargo.toml 版本号一致为 1.2.6" ($cliVer -match $majorMinor -and $tomlVer -eq $majorMinor) "cli=$cliVer, cargo=$tomlVer"
+# 版本号只认 Cargo.toml，这里不再写死，免得下次发版又漏改。
+$majorMinor = $tomlVer
+Assert "P0-8" "CLI / Cargo.toml 版本号一致为 $majorMinor" ($cliVer -match $majorMinor -and $tomlVer -eq $majorMinor) "cli=$cliVer, cargo=$tomlVer"
 
 # —————————————————————————————————————
 # P0-9: 文档含 int_to_f64，as f64 报错提示它
@@ -378,7 +379,7 @@ Assert "D16" "自定义 enum 可用 Some 变体" ($d16.Exit -eq 0 -and $d16.Out 
 # —————————————————————————————————————
 # 汇总输出
 # —————————————————————————————————————
-Write-Host "`n========== Aero 1.2.6 Verify Results =========="
+Write-Host "`n========== Aero $majorMinor Verify Results =========="
 Write-Host "Binary: $bin"
 Write-Host "CLI:    $cliVer"
 Write-Host ""

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Aero 1.2.6 — macOS uninstaller
+# Aero — macOS uninstaller
 # Thin wrapper around the installer's --uninstall flag.
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
