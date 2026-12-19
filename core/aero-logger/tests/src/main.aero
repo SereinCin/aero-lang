@@ -1,0 +1,46 @@
+// aero-logger 的测试程序。
+//
+// 跑法（在 core/aero-logger/tests 目录里）：
+//   aero run .
+// 或者编译成 exe 再跑：
+//   aero build . && ./target/aero/aero-logger-tests.exe
+//
+// 这个包只往 stdout 写，没有返回值，所以断言放在外面：
+// stdlib_packages.rs 会检查每一行的前缀和缩进。
+// 最后一行 PASS 标记是给外层测试认的。
+
+// 四个固定级别，看前缀对齐和大小写
+fn test_levels() {
+    log_error("boom");
+    log_warn("disk almost full");
+    log_info("started");
+    log_debug("x = 1");
+}
+
+// 错误路径就是 log_error 本身：消息里带 %s / %d 这种格式符，
+// 不能再被 print 二次解释，原样打出来。
+fn test_error_messages_with_format_chars() {
+    log_error("failed: %s and %d");
+    log_error("");
+}
+
+// 自己给级别名的通用入口
+fn test_generic_level() {
+    log("CUSTOM", "hello");
+    log("", "empty level");
+}
+
+// 分隔线、键值、小节标题
+fn test_structure() {
+    log_separator();
+    log_kv("host", "127.0.0.1");
+    log_kv("port", "8080");
+    log_kv("empty", "");
+    log_section("startup");
+}
+
+test_levels();
+test_error_messages_with_format_chars();
+test_generic_level();
+test_structure();
+print("aero-logger tests passed\n");
