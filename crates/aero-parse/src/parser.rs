@@ -28,6 +28,10 @@ pub struct ParseError {
 pub struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    /// 正在解析不带括号的条件（`if a && b {`）时为 true。这时 `名字 {` 里
+    /// 的花括号是语句块的开头，不是结构体字面量，所以先不当结构体解析。
+    /// 条件里显式写了括号就恢复成正常规则，`if (Point { x: 1 }).x > 0` 照样能写。
+    no_struct_lit: bool,
 }
 
 /// Aggregated attribute flags gathered from #[name] tokens before a
@@ -42,7 +46,11 @@ pub(crate) struct AttrFlags {
 }
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token]) -> Self {
-        Parser { tokens, pos: 0 }
+        Parser {
+            tokens,
+            pos: 0,
+            no_struct_lit: false,
+        }
     }
 
     /// Parse a whole program: `stmt*`
@@ -110,6 +118,11 @@ impl<'a> Parser<'a> {
             Some(t) if t.kind == TokenKind::Mod => self.parse_mod(),
             Some(t) if t.kind == TokenKind::Use => self.parse_use(),
             Some(t) if t.kind == TokenKind::Pub => self.parse_pub(),
+            Some(t) if matches!(&t.kind, TokenKind::Ident(n) if n == "elif") => Err(ParseError {
+                msg: "`elif` must follow an `if` block (write `if cond { } elif cond { }`)".to_string(),
+                line: t.line,
+                col: t.col,
+            }),
             _ => self.parse_expr_stmt(),
         }
     }
@@ -617,14 +630,21 @@ impl<'a> Parser<'a> {
         Ok(type_name)
     }
 
-    /// `for (x in iter) { ... }`
+    /// `for (x in iter) { ... }`，括号可省略：`for x in iter { ... }`
     fn parse_for(&mut self) -> Result<Stmt, ParseError> {
         let start = self.advance().expect("already checked for `for`");
-        self.expect_kind(&TokenKind::LParen, "left paren `(`")?;
+        let paren = self.eat(&TokenKind::LParen);
         let var = self.expect_ident()?;
         self.expect_kind(&TokenKind::In, "`in`")?;
-        let iter = self.parse_expr()?;
-        self.expect_kind(&TokenKind::RParen, "right paren `)`")?;
+        // 带括号时迭代器表达式读到 `)` 为止；不带括号时读到块的 `{` 为止
+        let iter = if paren {
+            self.parse_expr()?
+        } else {
+            self.parse_condition_no_paren()?
+        };
+        if paren {
+            self.expect_kind(&TokenKind::RParen, "right paren `)`")?;
+        }
         let (body, end) = self.parse_block_with_end()?;
         let span = Span {
             line: start.line,
@@ -1444,11 +1464,17 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Print(args, span))
     }
 
+    /// `if (cond) { ... }`，括号可省略：`if cond { ... }`。
+    /// `elif cond { ... }` 是 `else if cond { ... }` 的别名，两种写法都认。
     fn parse_if(&mut self) -> Result<Stmt, ParseError> {
         let start = self.advance().expect("already checked for `if`");
-        self.expect_kind(&TokenKind::LParen, "left paren `(`")?;
-        let cond = self.parse_expr()?;
-        self.expect_kind(&TokenKind::RParen, "right paren `)`")?;
+        let cond = self.parse_condition()?;
+        self.parse_if_tail(&start, cond)
+    }
+
+    /// `if` / `elif` 共用的后半段：先读 `{ then }`，再接可选的 `else`、
+    /// `else if` 或 `elif` 链。`elif` 会落成嵌套的 `if`，和 `else if` 一样。
+    fn parse_if_tail(&mut self, start: &Token, cond: Expr) -> Result<Stmt, ParseError> {
         let (then_body, then_end) = self.parse_block_with_end()?;
         let mut else_body = Vec::new();
         let mut end = then_end.end;
@@ -1463,6 +1489,10 @@ impl<'a> Parser<'a> {
                 else_body = body;
                 end = body_end.end;
             }
+        } else if self.at_elif() {
+            let stmt = self.parse_elif()?;
+            end = stmt.span().end;
+            else_body = vec![stmt];
         }
         let span = Span {
             line: start.line,
@@ -1478,11 +1508,41 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `elif cond { ... }` —— `elif` 词法上还是标识符，靠上下文认出来。
+    fn parse_elif(&mut self) -> Result<Stmt, ParseError> {
+        let start = self.advance().expect("already checked for `elif`");
+        let cond = self.parse_condition()?;
+        self.parse_if_tail(&start, cond)
+    }
+
+    /// 当前是不是一个 `elif` 标识符。
+    fn at_elif(&self) -> bool {
+        matches!(self.peek(), Some(t) if matches!(&t.kind, TokenKind::Ident(n) if n == "elif"))
+    }
+
+    /// `if` / `while` / `elif` 的条件表达式。括号写不写都行，老写法原样保留。
+    fn parse_condition(&mut self) -> Result<Expr, ParseError> {
+        if self.at(&TokenKind::LParen) {
+            // 带括号：交给正常表达式解析，括号本身按分组处理
+            return self.parse_expr();
+        }
+        self.parse_condition_no_paren()
+    }
+
+    /// 不带括号的条件：表达式一直读到块的 `{` 为止，读到名字后面跟 `{`
+    /// 也不能当结构体字面量（那是块的左花括号）。
+    fn parse_condition_no_paren(&mut self) -> Result<Expr, ParseError> {
+        let saved = self.no_struct_lit;
+        self.no_struct_lit = true;
+        let result = self.parse_expr();
+        self.no_struct_lit = saved;
+        result
+    }
+
+    /// `while (cond) { ... }`，括号可省略：`while cond { ... }`
     fn parse_while(&mut self) -> Result<Stmt, ParseError> {
         let start = self.advance().expect("already checked for `while`");
-        self.expect_kind(&TokenKind::LParen, "left paren `(`")?;
-        let cond = self.parse_expr()?;
-        self.expect_kind(&TokenKind::RParen, "right paren `)`")?;
+        let cond = self.parse_condition()?;
         let (body, end) = self.parse_block_with_end()?;
         let span = Span {
             line: start.line,
@@ -1738,8 +1798,9 @@ impl<'a> Parser<'a> {
                         args,
                         span,
                     }
-                } else if self.eat(&TokenKind::LBrace) {
+                } else if !self.no_struct_lit && self.eat(&TokenKind::LBrace) {
                     // Struct literal Name { field: expr, ... }
+                    // 不带括号的条件里 `名字 {` 是语句块，上面那个判断挡掉了
                     let mut fields = Vec::new();
                     while !self.at(&TokenKind::RBrace) {
                         let fname = self.expect_ident()?;
@@ -1942,31 +2003,13 @@ impl<'a> Parser<'a> {
                         col: tok.col,
                     });
                 }
-                let first = self.parse_expr()?;
-                if self.eat(&TokenKind::Comma) {
-                    // Tuple (a, b, ...)
-                    let mut elems = vec![first];
-                    if !self.at(&TokenKind::RParen) {
-                        loop {
-                            elems.push(self.parse_expr()?);
-                            if !self.eat(&TokenKind::Comma) {
-                                break;
-                            }
-                        }
-                    }
-                    let end = self.expect_kind(&TokenKind::RParen, "right paren `)`")?;
-                    let span = Span {
-                        line: tok.line,
-                        col: tok.col,
-                        start: tok.start,
-                        end: end.end,
-                    };
-                    Expr::Tuple(elems, span)
-                } else {
-                    // Single-element parens: grouping
-                    self.expect_kind(&TokenKind::RParen, "right paren `)`")?;
-                    first
-                }
+                // 括号里按正常规则走：老写法 `while (p.next()) {` 不受影响，
+                // `if (Point { x: 1 }).x > 0` 里的结构体字面量也照样能解析
+                let saved_no_struct = self.no_struct_lit;
+                self.no_struct_lit = false;
+                let inner = self.parse_paren_expr(&tok);
+                self.no_struct_lit = saved_no_struct;
+                inner?
             }
             TokenKind::LBracket => {
                 // Array literal `[a, b, ...]`, or repeat-initialization `[value; N]`.
@@ -2249,6 +2292,35 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(expr)
+    }
+
+    /// 括号表达式：`(expr)` 就是分组，`(a, b)` 是元组。左括号已经被吃掉。
+    fn parse_paren_expr(&mut self, open: &Token) -> Result<Expr, ParseError> {
+        let first = self.parse_expr()?;
+        if self.eat(&TokenKind::Comma) {
+            // Tuple (a, b, ...)
+            let mut elems = vec![first];
+            if !self.at(&TokenKind::RParen) {
+                loop {
+                    elems.push(self.parse_expr()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            let end = self.expect_kind(&TokenKind::RParen, "right paren `)`")?;
+            let span = Span {
+                line: open.line,
+                col: open.col,
+                start: open.start,
+                end: end.end,
+            };
+            Ok(Expr::Tuple(elems, span))
+        } else {
+            // Single-element parens: grouping
+            self.expect_kind(&TokenKind::RParen, "right paren `)`")?;
+            Ok(first)
+        }
     }
 
     // ---------- helpers ----------
@@ -2671,5 +2743,238 @@ fn _filter_impl(v: &mut Vec<i64>, pred: Fn) -> Vec<i64> { return Vec::new(); }
     fn missing_ident_after_let_errors() {
         let err = parse_src("let = 1;").unwrap_err();
         assert!(err.msg.contains("identifier"));
+    }
+
+    // ---------- 1.2.7 语法 B 级：条件括号可选、elif 别名 ----------
+
+    /// 顺着 `else` 里的嵌套 `if` 一路往下走的条件列表（`elif` 链就是这种形状）
+    fn if_chain_conds(stmt: &Stmt) -> Vec<&Expr> {
+        let mut conds = Vec::new();
+        let mut cur = stmt;
+        loop {
+            match cur {
+                Stmt::If { cond, else_body, .. } => {
+                    conds.push(cond);
+                    match else_body.as_slice() {
+                        [next @ Stmt::If { .. }] => cur = next,
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        conds
+    }
+
+    #[test]
+    fn if_cond_without_parens_parsed() {
+        let p = parse_src("let x = 1; if x > 0 { print(1); }").unwrap();
+        match &p.stmts[1] {
+            Stmt::If { cond, then_body, else_body, .. } => {
+                assert!(matches!(cond, Expr::Cmp { op: CmpOp::Gt, .. }));
+                assert_eq!(then_body.len(), 1);
+                assert!(else_body.is_empty());
+            }
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn if_cond_with_parens_still_parsed() {
+        // 老写法一个字都不改，照样能用
+        let p = parse_src("let x = 1; if (x > 0) { print(1); } else { print(0); }").unwrap();
+        match &p.stmts[1] {
+            Stmt::If { cond, then_body, else_body, .. } => {
+                assert!(matches!(cond, Expr::Cmp { op: CmpOp::Gt, .. }));
+                assert_eq!(then_body.len(), 1);
+                assert_eq!(else_body.len(), 1);
+            }
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn if_bare_condition_keeps_braces_as_block() {
+        // 不带括号时，条件后面那个 `{` 是语句块，不是结构体字面量
+        let p = parse_src("let flag = true; if flag { print(1); }").unwrap();
+        match &p.stmts[1] {
+            Stmt::If { cond, then_body, .. } => {
+                assert!(matches!(cond, Expr::Var(name, _) if name == "flag"));
+                assert_eq!(then_body.len(), 1);
+            }
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn if_bare_condition_empty_block_parsed() {
+        let p = parse_src("let flag = true; if flag { }").unwrap();
+        match &p.stmts[1] {
+            Stmt::If { cond, then_body, else_body, .. } => {
+                assert!(matches!(cond, Expr::Var(name, _) if name == "flag"));
+                assert!(then_body.is_empty());
+                assert!(else_body.is_empty());
+            }
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn if_bare_condition_logic_parsed() {
+        let p = parse_src("let a = true; let b = false; if a && b || !a { print(1); }").unwrap();
+        match &p.stmts[2] {
+            Stmt::If { cond, .. } => {
+                assert!(matches!(cond, Expr::Logic { op: LogicOp::Or, .. }));
+            }
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn while_cond_parens_optional() {
+        // 不带括号
+        let p = parse_src("let i = 0; while i < 3 { i = i + 1; }").unwrap();
+        match &p.stmts[1] {
+            Stmt::While { cond, body, .. } => {
+                assert!(matches!(cond, Expr::Cmp { op: CmpOp::Lt, .. }));
+                assert_eq!(body.len(), 1);
+            }
+            other => panic!("expected while statement, got {other:?}"),
+        }
+        // 带括号的老写法
+        let p = parse_src("let i = 0; while (i < 3) { i = i + 1; }").unwrap();
+        match &p.stmts[1] {
+            Stmt::While { cond, body, .. } => {
+                assert!(matches!(cond, Expr::Cmp { op: CmpOp::Lt, .. }));
+                assert_eq!(body.len(), 1);
+            }
+            other => panic!("expected while statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn for_cond_parens_optional() {
+        // 不带括号
+        let p = parse_src("let items = [1, 2]; for x in items { print(x); }").unwrap();
+        match &p.stmts[1] {
+            Stmt::For { var, iter, body, .. } => {
+                assert_eq!(var, "x");
+                assert!(matches!(iter, Expr::Var(name, _) if name == "items"));
+                assert_eq!(body.len(), 1);
+            }
+            other => panic!("expected for statement, got {other:?}"),
+        }
+        // 带括号的老写法
+        let p = parse_src("let items = [1, 2]; for (x in items) { print(x); }").unwrap();
+        match &p.stmts[1] {
+            Stmt::For { var, iter, body, .. } => {
+                assert_eq!(var, "x");
+                assert!(matches!(iter, Expr::Var(name, _) if name == "items"));
+                assert_eq!(body.len(), 1);
+            }
+            other => panic!("expected for statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn elif_chain_parsed() {
+        let p = parse_src(
+            "let a = 1; if a == 1 { print(1); } elif a == 2 { print(2); } elif a == 3 { print(3); } else { print(9); }",
+        )
+        .unwrap();
+        let conds = if_chain_conds(&p.stmts[1]);
+        assert_eq!(conds.len(), 3, "三个分支，最后一个 else 不占条件");
+        for (i, cond) in conds.iter().enumerate() {
+            assert!(
+                matches!(cond, Expr::Cmp { op: CmpOp::Eq, rhs, .. } if matches!(**rhs, Expr::Int(n, _) if n == (i as i64) + 1)),
+                "第 {i} 个分支的条件不对: {cond:?}"
+            );
+        }
+        // 最后一节挂着 else 块
+        let mut cur = &p.stmts[1];
+        for _ in 1..conds.len() {
+            match cur {
+                Stmt::If { else_body, .. } => cur = &else_body[0],
+                _ => unreachable!("elif 链应该是逐层嵌套的 if"),
+            }
+        }
+        match cur {
+            Stmt::If { else_body, .. } => {
+                assert_eq!(else_body.len(), 1);
+                assert!(matches!(&else_body[0], Stmt::Print(..)));
+            }
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn elif_cond_parens_optional() {
+        let p = parse_src("let a = 1; if (a == 1) { print(1); } elif (a == 2) { print(2); }").unwrap();
+        let conds = if_chain_conds(&p.stmts[1]);
+        assert_eq!(conds.len(), 2);
+        assert!(matches!(conds[1], Expr::Cmp { op: CmpOp::Eq, .. }));
+
+        let p = parse_src("let a = 1; if a == 1 { print(1); } elif a == 2 { print(2); }").unwrap();
+        let conds = if_chain_conds(&p.stmts[1]);
+        assert_eq!(conds.len(), 2);
+        assert!(matches!(conds[1], Expr::Cmp { op: CmpOp::Eq, .. }));
+    }
+
+    #[test]
+    fn elif_mixed_with_else_if_parsed() {
+        // `elif` 和 `else if` 混着写也认，都是同一棵树
+        let p = parse_src("let a = 1; if a == 1 { print(1); } else if a == 2 { print(2); } elif a == 3 { print(3); }").unwrap();
+        assert_eq!(if_chain_conds(&p.stmts[1]).len(), 3);
+    }
+
+    #[test]
+    fn nested_conditions_mixed_parens() {
+        let src = "let a = 1; \
+                   if a > 0 { \
+                       while a < 3 { \
+                           if (a == 1) { print(1); } elif a == 2 { print(2); } \
+                           a = a + 1; \
+                       } \
+                   } else { \
+                       for x in [1, 2] { print(x); } \
+                   }";
+        let p = parse_src(src).unwrap();
+        match &p.stmts[1] {
+            Stmt::If { then_body, else_body, .. } => {
+                assert_eq!(then_body.len(), 1);
+                assert_eq!(else_body.len(), 1);
+                match &then_body[0] {
+                    Stmt::While { body, .. } => {
+                        assert!(matches!(&body[0], Stmt::If { .. }));
+                        assert!(matches!(&body[1], Stmt::Assign { .. }));
+                    }
+                    other => panic!("expected while statement, got {other:?}"),
+                }
+                assert!(matches!(&else_body[0], Stmt::For { .. }));
+            }
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn struct_literal_survives_condition_context() {
+        // 普通表达式里的结构体字面量不受影响
+        let p = parse_src("let p = Point { x: 1 };").unwrap();
+        assert!(matches!(
+            &p.stmts[0],
+            Stmt::Let { init: Expr::StructLit { name, .. }, .. } if name == "Point"
+        ));
+        // 条件里显式写括号，结构体字面量照旧能解析
+        let p = parse_src("let p = Point { x: 1 }; if (Point { x: 2 }).x > 0 { print(1); }").unwrap();
+        match &p.stmts[1] {
+            Stmt::If { cond, .. } => assert!(matches!(cond, Expr::Cmp { op: CmpOp::Gt, .. })),
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn elif_without_if_errors() {
+        let err = parse_src("elif true { print(1); }").unwrap_err();
+        assert!(err.msg.contains("elif"), "错误信息里应该点出 elif: {}", err.msg);
     }
 }
