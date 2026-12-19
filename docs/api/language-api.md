@@ -237,13 +237,54 @@ fn xor_obfuscate(data: str, key: str) -> str
 fn constant_time_eq(a: str, b: str) -> bool
 ```
 
-### aero-csv
+### aero-csv（1.2.0）
+
+`parse_csv` 现在真的按 RFC 4180 读：引号包起来的字段、字段里的 `""` 转义、
+字段里换行都能处理。以前是按逗号硬切，`"a,b"` 会被拆成两个字段。
+
+解析结果和 aero-json 一样是扁平的：`CsvDoc` 持有一张字段表，
+`row_start[r]` 是第 r 行第一个字段的下标，所以行和列的访问都要过它。
 
 ```aero
+struct CsvDoc
+
+fn parse_csv(s: str) -> CsvDoc
+
+fn csv_ok(d: &CsvDoc) -> bool
+fn csv_rows(d: &CsvDoc) -> i64
+fn csv_cols(d: &CsvDoc, row: i64) -> i64
+fn csv_cell(d: &CsvDoc, row: i64, col: i64) -> str
+fn csv_cell_count(d: &CsvDoc) -> i64
+fn csv_record(d: &CsvDoc, row: i64) -> str
+
 fn csv_count_lines(s: str) -> i64
 fn csv_get_record(s: str, n: i64) -> str
 fn csv_count_fields(record: str) -> i64
 fn csv_get_field(record: str, n: i64) -> str
+```
+
+`csv_cell` / `csv_cols` 越界返回 `""` / `0`，不崩。
+`csv_record` 取的是这一行的原文，引号和字段里的换行都原样保留。
+
+```aero
+let d = parse_csv(read_file("data.csv"));
+print("%lld 行 %lld 列\n", csv_rows(&d), csv_cols(&d, 0));
+print("%s\n", csv_cell(&d, 0, 1));
+```
+
+细节：
+
+- 分隔符固定是逗号，换行认 `\n` 和 `\r\n`；字段里的 `\r\n` 会归一成 `\n`。
+- 空行跳过，不占一行；引号没闭合时 `csv_ok` 是 `false`，前面完整的行照样能读。
+- 收尾引号后面如果还有字符，不报错，直接接到字段后面（比 RFC 宽松）。
+- `csv_count_lines` / `csv_get_record` / `csv_count_fields` / `csv_get_field` 签名没变，
+  内部都换成走解析器了，所以带引号的数据也能正确处理。
+
+包自己的测试在 `core/aero-csv/tests`：
+
+```bash
+cd core/aero-csv/tests
+aero run .
 ```
 
 ### aero-http（libcurl FFI，1.2.0）
@@ -388,18 +429,61 @@ fn tcp_close(sock: &TcpSocket) -> void
 
 **只有客户端能力**：本包未提供 `bind` / `listen` / `accept`，无法直接做 TCP 服务端。
 
-### aero-regex（POSIX regex FFI）
+### aero-regex（POSIX regex FFI，1.2.0）
+
+底层是 libc 的 `regcomp` / `regexec` / `regfree`，用 POSIX 扩展正则，
+所以 `. * + ? [ ] ^ $ | {m,n}` 都能用。`\d` / `\w` / `\s` 会在编译前翻成
+`[[:digit:]]` / `[[:alnum:]_]` / `[[:space:]]`，写在 `[...]` 里也能翻。
 
 ```aero
 struct Regex
 struct RegexMatch
+struct RegexGroups
 
 fn regex_compile(pattern: str) -> Regex
+fn regex_compile_icase(pattern: str) -> Regex
+fn regex_compile_flags(pattern: str, cflags: i32) -> Regex
+
 fn regex_is_match(re: &Regex, text: str) -> bool
 fn regex_find(re: &Regex, text: str) -> RegexMatch
+fn regex_find_groups(re: &Regex, text: str) -> RegexGroups
 fn regex_free(re: &Regex) -> void
 fn regex_test(pattern: str, text: str) -> bool
 fn regex_group(text: str, m: RegexMatch) -> str
+
+fn regex_groups_matched(g: &RegexGroups) -> bool
+fn regex_group_count(g: &RegexGroups) -> i64
+fn regex_group_start(g: &RegexGroups, i: i64) -> i64
+fn regex_group_end(g: &RegexGroups, i: i64) -> i64
+fn regex_group_text(text: str, g: &RegexGroups, i: i64) -> str
+```
+
+分组方面以前 `nmatch=1`，只能拿到整体匹配；现在最多抓 10 组，第 0 组是整体。
+没参与匹配的组，`regex_group_start` 返回 `-1`，`regex_group_text` 返回空串。
+`regex_group_count` 是有效下标的边界（最大的已匹配下标 + 1），按它循环就行。
+
+```aero
+let re = regex_compile("(\\d+)-(\\d+)");
+let g = regex_find_groups(&re, "on 2024-12 ok");
+print("%lld 组\n", regex_group_count(&g));            // 3
+print("%s\n", regex_group_text("on 2024-12 ok", &g, 1)); // 2024
+regex_free(&re);
+```
+
+几个要注意的点：
+
+- 编译失败会打印一行 `regex compile error: ...`，之后 `Regex.valid` 是 `false`，
+  所有匹配函数都返回 false / 空，`regex_free` 是空操作。
+- 用的是 POSIX ERE：不支持 `(?:...)`、懒惰量词 `*?`、反向引用 `\1`、前后瞻。
+- `regex_t` 按 64 字节处理（glibc 的 x86_64 / aarch64 都是这个大小）。
+- 依赖 libc 自带的 regex，Linux / macOS 直接能用，不需要 `[link] libs`。
+  Windows 的 CRT 没有 `regcomp`，这个包在 Windows 上跑不起来。
+
+包自己的测试在 `core/aero-regex/tests`：
+
+```bash
+cd core/aero-regex/tests
+aero run .
 ```
 
 ### aero-test
@@ -422,14 +506,78 @@ fn format_bytes(bytes: i64) -> str
 fn timestamp() -> str
 ```
 
-### aero-toml
+### aero-toml（1.2.0）
+
+`parse_toml` 现在会解释 `[section]`，而且值带类型：字符串（转义解掉）、整数、
+浮点、布尔、数组。结果是一张扁平条目表，每条是 `(section, key, value, kind)`，
+顶层条目的 `section` 是空串。
 
 ```aero
+struct TomlDoc
+struct TomlEntry
 struct TomlValue
+
+fn parse_toml(s: str) -> TomlDoc
+
+fn toml_ok(d: &TomlDoc) -> bool
+fn toml_len(d: &TomlDoc) -> i64
+fn toml_section(d: &TomlDoc, i: i64) -> str
+fn toml_key(d: &TomlDoc, i: i64) -> str
+fn toml_value(d: &TomlDoc, i: i64) -> str
+fn toml_kind(d: &TomlDoc, i: i64) -> i64
+
+fn toml_get(d: &TomlDoc, section: str, key: str) -> str
+fn toml_get_any(d: &TomlDoc, key: str) -> str
+fn toml_has(d: &TomlDoc, section: str, key: str) -> bool
+fn toml_get_int(d: &TomlDoc, section: str, key: str) -> i64
+fn toml_get_float(d: &TomlDoc, section: str, key: str) -> f64
+fn toml_get_bool(d: &TomlDoc, section: str, key: str) -> bool
+
+fn toml_array_len(s: str) -> i64
+fn toml_array_at(s: str, idx: i64) -> str
+fn toml_array_str(s: str, idx: i64) -> str
+
+fn toml_value_kind(raw: str) -> i64
+fn toml_value_str(raw: str) -> str
 
 fn toml_parse_line(line: str) -> TomlValue
 fn toml_is_section(line: str) -> bool
 fn toml_is_comment(line: str) -> bool
+```
+
+`toml_kind` / `toml_value_kind` 返回 `TOML_STRING` / `TOML_INT` / `TOML_FLOAT` /
+`TOML_BOOL` / `TOML_ARRAY` / `TOML_UNKNOWN`。缺的键分别返回 `""` / `0` / `false`。
+`toml_get_any` 不看分段，按 key 找第一条。
+
+```aero
+let d = parse_toml(read_file("Cargo.toml"));
+print("%s\n", toml_get(&d, "package", "name"));
+print("%s\n", toml_get(&d, "package", "version"));
+let ports = toml_get(&d, "server", "ports");
+print("%lld 个端口\n", toml_array_len(ports));
+print("%s\n", toml_array_str(ports, 0));
+```
+
+支持的语法：
+
+- 基本字符串 `"..."`，转义认 `\" \\ \n \t \r \b \f \uXXXX`；字面量字符串 `'...'` 不转义。
+- 整数可带 `+` / `-` 和下划线，浮点认小数点和指数。
+- `true` / `false`、单层数组、行内 `#` 注释。
+- `[a.b]` 分段名原样保留；`[[items]]` 按同名分段处理，重复的段会出多条同 section 的条目。
+- 带引号的键（`"a key" = 1`）会被解掉引号。
+
+不支持，遇到就当普通文本或坏行：多行字符串、跨行数组、嵌套数组、内联表 `{ }`、
+日期时间。一行里既没有 `=` 也不是注释/分段时，`toml_ok` 记 `false`，但已经解出来的
+条目仍然保留。
+
+`toml_parse_line` / `toml_is_section` / `toml_is_comment` 签名没变，`toml_parse_line`
+现在也会解字符串转义，三个函数都先跳过行首空白。
+
+包自己的测试在 `core/aero-toml/tests`：
+
+```bash
+cd core/aero-toml/tests
+aero run .
 ```
 
 ---

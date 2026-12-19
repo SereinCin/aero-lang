@@ -1,0 +1,181 @@
+// aero-regex 的测试程序。
+//
+// 跑法（在 core/aero-regex/tests 目录里）：
+//   aero run .
+// 断言失败会先打印一行 FAIL，然后 assert 中止，进程非 0 退出。
+
+fn expect_i64(got: i64, want: i64, what: str) {
+    if (got != want) {
+        print("FAIL %s: want %lld, got %lld\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_str(got: str, want: str, what: str) {
+    if (str_cmp(got, want) != 0) {
+        print("FAIL %s: want [%s], got [%s]\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_true(cond: bool, what: str) {
+    if (!cond) {
+        print("FAIL %s\n", what);
+        assert(false);
+    }
+}
+
+// 普通字面量
+fn test_literal() {
+    expect_true(regex_test("abc", "xxabcxx"), "literal match");
+    expect_true(!regex_test("abc", "ab"), "literal no match");
+    expect_true(!regex_test("abc", ""), "empty text");
+    expect_true(regex_test("", "anything"), "empty pattern matches");
+}
+
+// 常用元字符：. * + ? [] ^ $ |
+fn test_metacharacters() {
+    expect_true(regex_test("a.c", "abc"), "dot");
+    expect_true(!regex_test("a.c", "ac"), "dot needs one char");
+    expect_true(regex_test("ab*c", "ac"), "star zero");
+    expect_true(regex_test("ab*c", "abbbc"), "star many");
+    expect_true(!regex_test("ab+c", "ac"), "plus needs one");
+    expect_true(regex_test("ab+c", "abc"), "plus one");
+    expect_true(regex_test("ab?c", "ac"), "question zero");
+    expect_true(regex_test("ab?c", "abc"), "question one");
+    expect_true(!regex_test("ab?c", "abbc"), "question at most one");
+    expect_true(regex_test("[0-9]+", "abc123"), "class digits");
+    expect_true(!regex_test("^[0-9]+$", "12a"), "class anchored");
+    expect_true(regex_test("[^0-9]+", "abc"), "negated class");
+    expect_true(!regex_test("^[^0-9]+$", "a1"), "negated class full");
+    expect_true(regex_test("^abc$", "abc"), "anchors");
+    expect_true(!regex_test("^abc$", "xabc"), "caret");
+    expect_true(!regex_test("^abc$", "abcx"), "dollar");
+    expect_true(regex_test("cat|dog", "hotdog"), "alternation");
+    expect_true(regex_test("^(cat|dog)s$", "cats"), "group with alternation");
+}
+
+// {m,n} 计数
+fn test_repetition() {
+    expect_true(regex_test("^a{2,3}$", "aa"), "count min");
+    expect_true(regex_test("^a{2,3}$", "aaa"), "count max");
+    expect_true(!regex_test("^a{2,3}$", "a"), "count under");
+    expect_true(!regex_test("^a{2,3}$", "aaaa"), "count over");
+    expect_true(regex_test("^a{3}$", "aaa"), "exact count");
+}
+
+// \d \w \s 的翻译
+fn test_shorthand_classes() {
+    expect_true(regex_test("^\\d{3}$", "123"), "backslash d");
+    expect_true(!regex_test("^\\d{3}$", "12a"), "backslash d no match");
+    expect_true(regex_test("^\\w+$", "a_1"), "backslash w");
+    expect_true(!regex_test("^\\w+$", "a b"), "backslash w stops at space");
+    expect_true(regex_test("\\s", "a b"), "backslash s");
+    expect_true(regex_test("^[\\d]+$", "42"), "backslash d inside class");
+    // 其他转义原样传给 regcomp，\. 就是字面的点
+    expect_true(regex_test("^a\\.c$", "a.c"), "escaped dot");
+    expect_true(!regex_test("^a\\.c$", "abc"), "escaped dot is literal");
+}
+
+// 分组捕获
+fn test_groups() {
+    let re = regex_compile("(\\d+)-(\\d+)");
+    expect_true(regex_is_match(&re, "on 2024-12 ok"), "groups match");
+    let g = regex_find_groups(&re, "on 2024-12 ok");
+    expect_true(regex_groups_matched(&g), "groups matched flag");
+    expect_i64(regex_group_count(&g), 3, "group count");
+    expect_str(regex_group_text("on 2024-12 ok", &g, 0), "2024-12", "group 0");
+    expect_str(regex_group_text("on 2024-12 ok", &g, 1), "2024", "group 1");
+    expect_str(regex_group_text("on 2024-12 ok", &g, 2), "12", "group 2");
+    expect_i64(regex_group_start(&g, 1), 3, "group 1 start");
+    expect_i64(regex_group_end(&g, 1), 7, "group 1 end");
+    // 越界的组返回 -1 / 空串
+    expect_i64(regex_group_start(&g, 7), -1, "group start out of range");
+    expect_str(regex_group_text("on 2024-12 ok", &g, 7), "", "group text out of range");
+    regex_free(&re);
+}
+
+// 可选分组没参与匹配时是 -1，但下标不乱
+fn test_optional_group() {
+    let re = regex_compile("(a)?(b)");
+    let g = regex_find_groups(&re, "b");
+    expect_true(regex_groups_matched(&g), "optional group matches");
+    expect_i64(regex_group_count(&g), 3, "optional group count");
+    expect_i64(regex_group_start(&g, 1), -1, "unmatched group start");
+    expect_str(regex_group_text("b", &g, 1), "", "unmatched group text");
+    expect_str(regex_group_text("b", &g, 2), "b", "group after optional");
+    regex_free(&re);
+}
+
+// 嵌套分组
+fn test_nested_groups() {
+    let re = regex_compile("((a)(b))");
+    let g = regex_find_groups(&re, "zaab");
+    expect_i64(regex_group_count(&g), 4, "nested group count");
+    expect_str(regex_group_text("zaab", &g, 0), "ab", "nested outer");
+    expect_str(regex_group_text("zaab", &g, 1), "ab", "nested mid");
+    expect_str(regex_group_text("zaab", &g, 2), "a", "nested inner a");
+    expect_str(regex_group_text("zaab", &g, 3), "b", "nested inner b");
+    regex_free(&re);
+}
+
+// 没匹配上的时候，各种取值都要能安全返回
+fn test_no_match() {
+    let re = regex_compile("^zzz$");
+    let g = regex_find_groups(&re, "abc");
+    expect_true(!regex_groups_matched(&g), "no match flag");
+    expect_i64(regex_group_count(&g), 0, "no match count");
+    expect_str(regex_group_text("abc", &g, 0), "", "no match text");
+    expect_i64(regex_group_start(&g, 0), -1, "no match start");
+    let m = regex_find(&re, "abc");
+    expect_true(!m.matched, "find no match");
+    expect_str(regex_group("abc", m), "", "group no match");
+    regex_free(&re);
+}
+
+// 整体匹配：regex_find + regex_group
+fn test_find() {
+    let re = regex_compile("b+");
+    let m = regex_find(&re, "abbbc");
+    expect_true(m.matched, "find matched");
+    expect_i64(m.start, 1, "find start");
+    expect_i64(m.end, 4, "find end");
+    expect_str(regex_group("abbbc", m), "bbb", "find text");
+    regex_free(&re);
+}
+
+// 忽略大小写
+fn test_icase() {
+    let ci = regex_compile_icase("hello");
+    expect_true(regex_is_match(&ci, "HeLLo"), "icase match");
+    regex_free(&ci);
+    let cs = regex_compile("hello");
+    expect_true(!regex_is_match(&cs, "HeLLo"), "case sensitive");
+    regex_free(&cs);
+}
+
+// 坏正则不能崩，valid=false 之后所有调用都是安全返回
+fn test_bad_pattern() {
+    let bad = regex_compile("(unclosed");
+    expect_true(!regex_is_match(&bad, "anything"), "bad pattern no match");
+    let g = regex_find_groups(&bad, "anything");
+    expect_true(!regex_groups_matched(&g), "bad pattern no groups");
+    let m = regex_find(&bad, "anything");
+    expect_true(!m.matched, "bad pattern no find");
+    // 没编译成功时 free 是空操作
+    regex_free(&bad);
+    expect_true(true, "free bad pattern");
+}
+
+test_literal();
+test_metacharacters();
+test_repetition();
+test_shorthand_classes();
+test_groups();
+test_optional_group();
+test_nested_groups();
+test_no_match();
+test_find();
+test_icase();
+test_bad_pattern();
+print("aero-regex tests passed\n");

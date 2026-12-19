@@ -1,90 +1,209 @@
 // aero-csv
-// Line-splitting CSV, no quote-aware parsing.
-// If your data has commas inside quoted fields, this won't work.
-// A proper state machine is on the list.
+// 真正的 CSV 解析：引号包起来的字段、字段里的双引号转义（""）、字段里换行，
+// 都按 RFC 4180 处理。以前是拿逗号硬切，带引号的数据一进来就散架。
+//
+// 和 aero-json 一样，解析结果是一张扁平的字段表，不是记录数组：
+// 1.2.x 的结构体还不能写自引用字段，只能用下标串。
+//   row_start[r] 是第 r 行第一个字段在 fields 里的下标，比行数多一项，
+//   最后一项等于 fields 的总数。
+//   row_begin / row_end 是这一行在原文里的字符区间，给 csv_record 用。
+//
+// 用法：
+//   let d = parse_csv(read_file("data.csv"));
+//   print("%lld 行 %lld 列\n", csv_rows(&d), csv_cols(&d, 0));
+//   print("%s\n", csv_cell(&d, 0, 1));
 
-// Count lines by scanning for newlines. Off-by-one hazard:
-// if the last line has no trailing newline, it still counts.
-fn csv_count_lines(s: str) -> i64 {
-    let src = String::from(s);
-    let n = src.len();
-    let count = 0;
+const CSV_COMMA: i64 = 44;
+const CSV_QUOTE: i64 = 34;
+const CSV_LF: i64 = 10;
+const CSV_CR: i64 = 13;
+
+struct CsvDoc {
+    src: str,           // 原文，csv_record 从这里切
+    fields: Vec<str>,   // 所有字段，按行优先摊平
+    row_start: Vec<i64>, // 每行第一个字段的下标，末尾多一个哨兵
+    row_begin: Vec<i64>, // 每行在原文里的起点
+    row_end: Vec<i64>,   // 每行在原文里的终点（不含换行）
+    ok: bool,            // 引号没闭合就是 false
+}
+
+// 收尾一行：把最后一个字段塞进 fields，再记下这一行的边界。
+fn csv_close_row(d: &mut CsvDoc, last: str, begin: i64, end: i64) {
+    d.fields.push(last);
+    d.row_start.push(d.fields.len());
+    d.row_begin.push(begin);
+    d.row_end.push(end);
+}
+
+// 解析整份 CSV。空行直接跳过，不占一行；引号没闭合时 ok=false，
+// 坏掉的那一行不落库，前面解析好的行仍然可用。
+fn parse_csv(s: str) -> CsvDoc {
+    let d = CsvDoc {
+        src: s,
+        fields: Vec::new(),
+        row_start: Vec::new(),
+        row_begin: Vec::new(),
+        row_end: Vec::new(),
+        ok: true,
+    };
+    d.row_start.push(0);
+    let buf = String::from(s);
+    let n = buf.len();
+    let cur = String::new();
     let i = 0;
+    let in_quotes = false;
+    let at_start = true;   // 站在字段开头，还没读到内容
+    let row_base = 0;      // 本行开始前 fields 的长度，用来判断空行
+    let rec_begin = 0;     // 本行在原文里的起点
     while (i < n) {
-        if (src.at(i) == 10) {
-            count = count + 1;
-        }
-        i = i + 1;
-    }
-    if ((n > 0) && (src.at(n - 1) != 10)) {
-        count = count + 1;
-    }
-    return count;
-}
-
-// Return the n-th record (0-indexed). Scans until it finds the nth newline,
-// then copies everything until the next one.
-fn csv_get_record(s: str, n: i64) -> str {
-    let src = String::from(s);
-    let sl = src.len();
-    let current = 0;
-    let i = 0;
-    while (i < sl) {
-        if (current == n) {
-            let line = "";
-            let j = i;
-            while ((j < sl) && (src.at(j) != 10)) {
-                line = line + format("%c", src.at(j));
-                j = j + 1;
+        let c = buf.at(i);
+        if (at_start) {
+            if (c == CSV_QUOTE) {
+                // 引号开头，进引号模式
+                in_quotes = true;
+                at_start = false;
+                i = i + 1;
+            } else if (c == CSV_COMMA) {
+                // 逗号开头就是这个字段为空
+                d.fields.push(cur.data());
+                cur = String::new();
+                i = i + 1;
+            } else if ((c == CSV_LF) || (c == CSV_CR)) {
+                // 行首遇到换行。只有整行都没内容才当空行跳过
+                if (!((cur.len() == 0) && (d.fields.len() == row_base))) {
+                    csv_close_row(&mut d, cur.data(), rec_begin, i);
+                    cur = String::new();
+                }
+                row_base = d.fields.len();
+                if ((c == CSV_CR) && (i + 1 < n) && (buf.at(i + 1) == CSV_LF)) {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+                rec_begin = i;
+            } else {
+                cur.push(c);
+                at_start = false;
+                i = i + 1;
             }
-            return line;
+        } else if (in_quotes) {
+            if (c == CSV_QUOTE) {
+                if ((i + 1 < n) && (buf.at(i + 1) == CSV_QUOTE)) {
+                    // "" 是一个字面双引号
+                    cur.push(CSV_QUOTE);
+                    i = i + 2;
+                } else {
+                    // 收尾引号，后面回到普通模式
+                    in_quotes = false;
+                    i = i + 1;
+                }
+            } else if (c == CSV_CR) {
+                // 引号里的换行原样保留，CRLF 统一成单个 \n
+                cur.push(CSV_LF);
+                if ((i + 1 < n) && (buf.at(i + 1) == CSV_LF)) {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+            } else {
+                cur.push(c);
+                i = i + 1;
+            }
+        } else {
+            if (c == CSV_COMMA) {
+                d.fields.push(cur.data());
+                cur = String::new();
+                at_start = true;
+                i = i + 1;
+            } else if ((c == CSV_LF) || (c == CSV_CR)) {
+                csv_close_row(&mut d, cur.data(), rec_begin, i);
+                cur = String::new();
+                row_base = d.fields.len();
+                if ((c == CSV_CR) && (i + 1 < n) && (buf.at(i + 1) == CSV_LF)) {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+                rec_begin = i;
+                at_start = true;
+            } else {
+                // 收尾引号后面多出来的字符不报错，直接接上去
+                cur.push(c);
+                i = i + 1;
+            }
         }
-        if (src.at(i) == 10) {
-            current = current + 1;
-        }
-        i = i + 1;
     }
-    return "";
+    if (in_quotes) {
+        // 引号没闭上，这一行丢掉
+        d.ok = false;
+    } else if (!((cur.len() == 0) && (d.fields.len() == row_base))) {
+        csv_close_row(&mut d, cur.data(), rec_begin, n);
+    }
+    return d;
 }
 
-// Count commas + 1. Empty string → 0.
-fn csv_count_fields(record: str) -> i64 {
-    let r = String::from(record);
-    let n = r.len();
-    if (n == 0) {
+fn csv_ok(d: &CsvDoc) -> bool {
+    return d.ok;
+}
+
+// 行数
+fn csv_rows(d: &CsvDoc) -> i64 {
+    return d.row_start.len() - 1;
+}
+
+// 第 row 行的列数，越界返回 0
+fn csv_cols(d: &CsvDoc, row: i64) -> i64 {
+    if ((row < 0) || (row >= csv_rows(d))) {
         return 0;
     }
-    let count = 1;
-    let i = 0;
-    while (i < n) {
-        if (r.at(i) == 44) {
-            count = count + 1;
-        }
-        i = i + 1;
-    }
-    return count;
+    return d.row_start.get(row + 1) - d.row_start.get(row);
 }
 
-// Return the n-th comma-separated field (0-indexed).
-fn csv_get_field(record: str, n: i64) -> str {
-    let r = String::from(record);
-    let rl = r.len();
-    let current = 0;
-    let i = 0;
-    while (i < rl) {
-        if (current == n) {
-            let field = "";
-            let j = i;
-            while ((j < rl) && (r.at(j) != 44)) {
-                field = field + format("%c", r.at(j));
-                j = j + 1;
-            }
-            return field;
-        }
-        if (r.at(i) == 44) {
-            current = current + 1;
-        }
-        i = i + 1;
+// 取一个格子，越界返回空串
+fn csv_cell(d: &CsvDoc, row: i64, col: i64) -> str {
+    if ((row < 0) || (row >= csv_rows(d))) {
+        return "";
     }
-    return "";
+    if ((col < 0) || (col >= csv_cols(d, row))) {
+        return "";
+    }
+    return d.fields.get(d.row_start.get(row) + col);
+}
+
+// 所有字段的总数，跨行累加
+fn csv_cell_count(d: &CsvDoc) -> i64 {
+    return d.fields.len();
+}
+
+// 第 row 行的原文（带引号、带字段里的换行），越界返回空串
+fn csv_record(d: &CsvDoc, row: i64) -> str {
+    if ((row < 0) || (row >= csv_rows(d))) {
+        return "";
+    }
+    return substr(d.src, d.row_begin.get(row), d.row_end.get(row));
+}
+
+// ---- 旧接口，签名不变，但内部都改成走解析器了 ----
+
+fn csv_count_lines(s: str) -> i64 {
+    let d = parse_csv(s);
+    return csv_rows(&d);
+}
+
+fn csv_get_record(s: str, n: i64) -> str {
+    let d = parse_csv(s);
+    return csv_record(&d, n);
+}
+
+fn csv_count_fields(record: str) -> i64 {
+    let d = parse_csv(record);
+    if (csv_rows(&d) == 0) {
+        return 0;
+    }
+    return csv_cols(&d, 0);
+}
+
+fn csv_get_field(record: str, n: i64) -> str {
+    let d = parse_csv(record);
+    return csv_cell(&d, 0, n);
 }

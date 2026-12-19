@@ -1,0 +1,179 @@
+// aero-toml 的测试程序。
+//
+// 跑法（在 core/aero-toml/tests 目录里）：
+//   aero run .
+// 断言失败会先打印一行 FAIL，然后 assert 中止，进程非 0 退出。
+
+fn expect_i64(got: i64, want: i64, what: str) {
+    if (got != want) {
+        print("FAIL %s: want %lld, got %lld\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_str(got: str, want: str, what: str) {
+    if (str_cmp(got, want) != 0) {
+        print("FAIL %s: want [%s], got [%s]\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_true(cond: bool, what: str) {
+    if (!cond) {
+        print("FAIL %s\n", what);
+        assert(false);
+    }
+}
+
+fn expect_float(got: f64, want: f64, what: str) {
+    let diff = got - want;
+    if ((diff > 0.0001) || (diff < -0.0001)) {
+        print("FAIL %s: want %f, got %f\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn fixture() -> str {
+    return "# 顶层配置\nname = \"aero\"\nversion = \"1.2.7\"\ndescription = 'C:\\Users\\aero'\n[server]\nhost = \"127.0.0.1\"\nport = 8080\ndebug = true\nsecure = false\nratio = 0.75\nneg = -2.5\nexp = 1e3\nbig = 1_000_000\nports = [80, 443, 8080]\nnames = [\"a\", \"b,c\"]\n";
+}
+
+// 顶层键和分段里的键要分得开
+fn test_basic() {
+    let d = parse_toml(fixture());
+    expect_true(toml_ok(&d), "fixture parses");
+    expect_str(toml_get(&d, "", "name"), "aero", "top level name");
+    expect_str(toml_get(&d, "", "version"), "1.2.7", "version");
+    expect_i64(toml_len(&d), 13, "entry count");
+    expect_str(toml_section(&d, 0), "", "first entry section");
+    expect_str(toml_key(&d, 0), "name", "first entry key");
+    expect_i64(toml_kind(&d, 0), TOML_STRING, "first entry kind");
+    // 顶层的 host 不存在，host 只在 [server] 里
+    expect_str(toml_get(&d, "", "host"), "", "no top level host");
+    expect_str(toml_get(&d, "server", "host"), "127.0.0.1", "server host");
+    expect_true(toml_has(&d, "server", "port"), "has port");
+    expect_true(!toml_has(&d, "server", "nope"), "has missing");
+    // 不分段按 key 找
+    expect_str(toml_get_any(&d, "host"), "127.0.0.1", "get_any");
+    expect_str(toml_get_any(&d, "nope"), "", "get_any missing");
+}
+
+// 基本类型：整数、浮点、布尔
+fn test_types() {
+    let d = parse_toml(fixture());
+    expect_i64(toml_get_int(&d, "server", "port"), 8080, "int value");
+    expect_i64(toml_get_int(&d, "server", "big"), 1000000, "underscore int");
+    expect_float(toml_get_float(&d, "server", "ratio"), 0.75, "float value");
+    expect_float(toml_get_float(&d, "server", "neg"), -2.5, "negative float");
+    expect_float(toml_get_float(&d, "server", "exp"), 1000.0, "exponent");
+    expect_true(toml_get_bool(&d, "server", "debug"), "true bool");
+    expect_true(!toml_get_bool(&d, "server", "secure"), "false bool");
+    // 缺失的键按零值返回
+    expect_i64(toml_get_int(&d, "server", "missing"), 0, "missing int");
+    expect_true(!toml_get_bool(&d, "server", "missing"), "missing bool");
+    expect_float(toml_get_float(&d, "server", "missing"), 0.0, "missing float");
+    // 字面量字符串不认转义
+    expect_str(toml_get(&d, "", "description"), "C:\\Users\\aero", "literal string");
+}
+
+// 基本字符串的转义
+fn test_string_escapes() {
+    let d = parse_toml("msg = \"line1\\nline2\\t\\\"q\\\" \\\\ \\u00e9\"\n");
+    expect_true(toml_ok(&d), "escaped string parses");
+    expect_str(toml_get(&d, "", "msg"), "line1\nline2\t\"q\" \\ é", "escapes decoded");
+    // 坏掉的 \u 位数不够时不能越界读
+    let short = parse_toml("bad = \"\\u12\"\n");
+    expect_true(toml_ok(&short), "short unicode still parses");
+}
+
+// 注释：整行注释、值后面的注释、引号里的 # 不算注释
+fn test_comments() {
+    let d = parse_toml("# 这是注释\na = 1 # 行尾注释\nb = \"x#y\"\n");
+    expect_true(toml_ok(&d), "comments parse");
+    expect_i64(toml_len(&d), 2, "comment lines skipped");
+    expect_i64(toml_get_int(&d, "", "a"), 1, "value before comment");
+    expect_str(toml_get(&d, "", "b"), "x#y", "hash inside quotes");
+}
+
+// 数组：数字和带逗号的字符串
+fn test_arrays() {
+    let d = parse_toml(fixture());
+    let ports = toml_get(&d, "server", "ports");
+    expect_i64(toml_array_len(ports), 3, "ports length");
+    expect_str(toml_array_at(ports, 0), "80", "ports[0]");
+    expect_str(toml_array_at(ports, 2), "8080", "ports[2]");
+    expect_str(toml_array_at(ports, 5), "", "ports out of range");
+    let names = toml_get(&d, "server", "names");
+    expect_i64(toml_array_len(names), 2, "quoted array length");
+    expect_str(toml_array_at(names, 1), "\"b,c\"", "array item raw");
+    expect_str(toml_array_str(names, 1), "b,c", "array item decoded");
+    // 空数组和尾部逗号
+    let empty = parse_toml("e = []\n");
+    expect_i64(toml_array_len(toml_get(&empty, "", "e")), 0, "empty array");
+    let trailing = parse_toml("t = [1, 2,]\n");
+    expect_i64(toml_array_len(toml_get(&trailing, "", "t")), 2, "trailing comma");
+    // 数组的值类型是 TOML_ARRAY
+    let arr = parse_toml("a = [1]\n");
+    expect_i64(toml_kind(&arr, 0), TOML_ARRAY, "array kind");
+}
+
+// 分段：带点的名字、[[数组表]]、带引号的键
+fn test_sections() {
+    let d = parse_toml("[a.b]\nk = 1\n[[items]]\nname = \"one\"\n[[items]]\nname = \"two\"\n\"a key\" = 2\n");
+    expect_true(toml_ok(&d), "sections parse");
+    expect_str(toml_section(&d, 0), "a.b", "dotted section");
+    expect_i64(toml_get_int(&d, "a.b", "k"), 1, "dotted section value");
+    expect_str(toml_section(&d, 1), "items", "array table section");
+    expect_str(toml_get(&d, "items", "name"), "one", "first array table entry");
+    expect_i64(toml_get_int(&d, "items", "a key"), 2, "quoted key");
+    // 注释里的分段头不算
+    let c = parse_toml("# [nope]\nk = 2\n");
+    expect_str(toml_get(&c, "", "k"), "2", "section header in comment");
+    expect_str(toml_get(&c, "nope", "k"), "", "comment section not applied");
+}
+
+// 坏行：ok=false，但已经读到的条目还在
+fn test_bad_lines() {
+    let d = parse_toml("ok = 1\noops\n[broken\n");
+    expect_true(!toml_ok(&d), "bad lines flagged");
+    expect_i64(toml_get_int(&d, "", "ok"), 1, "good line kept");
+    // 空文档是合法的
+    let empty = parse_toml("");
+    expect_true(toml_ok(&empty), "empty doc ok");
+    expect_i64(toml_len(&empty), 0, "empty doc entries");
+}
+
+// 旧接口：签名不变
+fn test_legacy_helpers() {
+    let v = toml_parse_line("x = 42");
+    expect_str(v.key, "x", "parse_line key");
+    expect_str(v.value, "42", "parse_line int value");
+    let s = toml_parse_line("s = \"hi\"");
+    expect_str(s.key, "s", "parse_line string key");
+    expect_str(s.value, "hi", "parse_line string value");
+    let none = toml_parse_line("no equals here");
+    expect_str(none.key, "", "parse_line no equals");
+    let sec = toml_parse_line("[server]");
+    expect_str(sec.key, "", "parse_line section");
+    expect_true(toml_is_section("[a]"), "is_section");
+    expect_true(toml_is_section("  [a]"), "is_section with spaces");
+    expect_true(!toml_is_section("a = 1"), "is_section false");
+    expect_true(toml_is_comment("# x"), "is_comment");
+    expect_true(toml_is_comment("   # x"), "is_comment with spaces");
+    expect_true(!toml_is_comment("a = 1"), "is_comment false");
+    // 单段值的类型判断
+    expect_i64(toml_value_kind("\"s\""), TOML_STRING, "value_kind string");
+    expect_i64(toml_value_kind("7"), TOML_INT, "value_kind int");
+    expect_i64(toml_value_kind("1.5"), TOML_FLOAT, "value_kind float");
+    expect_i64(toml_value_kind("true"), TOML_BOOL, "value_kind bool");
+    expect_str(toml_value_str("'raw\\n'"), "raw\\n", "value_str literal");
+}
+
+test_basic();
+test_types();
+test_string_escapes();
+test_comments();
+test_arrays();
+test_sections();
+test_bad_lines();
+test_legacy_helpers();
+print("aero-toml tests passed\n");
