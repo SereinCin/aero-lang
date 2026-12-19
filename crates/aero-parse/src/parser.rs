@@ -118,6 +118,11 @@ impl<'a> Parser<'a> {
             Some(t) if t.kind == TokenKind::Mod => self.parse_mod(),
             Some(t) if t.kind == TokenKind::Use => self.parse_use(),
             Some(t) if t.kind == TokenKind::Pub => self.parse_pub(),
+            Some(t) if matches!(&t.kind, TokenKind::Ident(n) if n == "elif") => Err(ParseError {
+                msg: "`elif` must follow an `if` block (write `if cond { } elif cond { }`)".to_string(),
+                line: t.line,
+                col: t.col,
+            }),
             _ => self.parse_expr_stmt(),
         }
     }
@@ -1459,10 +1464,17 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Print(args, span))
     }
 
-    /// `if (cond) { ... }`，括号可省略：`if cond { ... }`
+    /// `if (cond) { ... }`，括号可省略：`if cond { ... }`。
+    /// `elif cond { ... }` 是 `else if cond { ... }` 的别名，两种写法都认。
     fn parse_if(&mut self) -> Result<Stmt, ParseError> {
         let start = self.advance().expect("already checked for `if`");
         let cond = self.parse_condition()?;
+        self.parse_if_tail(&start, cond)
+    }
+
+    /// `if` / `elif` 共用的后半段：先读 `{ then }`，再接可选的 `else`、
+    /// `else if` 或 `elif` 链。`elif` 会落成嵌套的 `if`，和 `else if` 一样。
+    fn parse_if_tail(&mut self, start: &Token, cond: Expr) -> Result<Stmt, ParseError> {
         let (then_body, then_end) = self.parse_block_with_end()?;
         let mut else_body = Vec::new();
         let mut end = then_end.end;
@@ -1477,6 +1489,10 @@ impl<'a> Parser<'a> {
                 else_body = body;
                 end = body_end.end;
             }
+        } else if self.at_elif() {
+            let stmt = self.parse_elif()?;
+            end = stmt.span().end;
+            else_body = vec![stmt];
         }
         let span = Span {
             line: start.line,
@@ -1492,7 +1508,19 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `if` / `while` 的条件表达式。括号写不写都行，老写法原样保留。
+    /// `elif cond { ... }` —— `elif` 词法上还是标识符，靠上下文认出来。
+    fn parse_elif(&mut self) -> Result<Stmt, ParseError> {
+        let start = self.advance().expect("already checked for `elif`");
+        let cond = self.parse_condition()?;
+        self.parse_if_tail(&start, cond)
+    }
+
+    /// 当前是不是一个 `elif` 标识符。
+    fn at_elif(&self) -> bool {
+        matches!(self.peek(), Some(t) if matches!(&t.kind, TokenKind::Ident(n) if n == "elif"))
+    }
+
+    /// `if` / `while` / `elif` 的条件表达式。括号写不写都行，老写法原样保留。
     fn parse_condition(&mut self) -> Result<Expr, ParseError> {
         if self.at(&TokenKind::LParen) {
             // 带括号：交给正常表达式解析，括号本身按分组处理
@@ -2717,7 +2745,26 @@ fn _filter_impl(v: &mut Vec<i64>, pred: Fn) -> Vec<i64> { return Vec::new(); }
         assert!(err.msg.contains("identifier"));
     }
 
-    // ---------- 1.2.7 语法 B 级：条件括号可选 ----------
+    // ---------- 1.2.7 语法 B 级：条件括号可选、elif 别名 ----------
+
+    /// 顺着 `else` 里的嵌套 `if` 一路往下走的条件列表（`elif` 链就是这种形状）
+    fn if_chain_conds(stmt: &Stmt) -> Vec<&Expr> {
+        let mut conds = Vec::new();
+        let mut cur = stmt;
+        loop {
+            match cur {
+                Stmt::If { cond, else_body, .. } => {
+                    conds.push(cond);
+                    match else_body.as_slice() {
+                        [next @ Stmt::If { .. }] => cur = next,
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        conds
+    }
 
     #[test]
     fn if_cond_without_parens_parsed() {
@@ -2830,11 +2877,62 @@ fn _filter_impl(v: &mut Vec<i64>, pred: Fn) -> Vec<i64> { return Vec::new(); }
     }
 
     #[test]
+    fn elif_chain_parsed() {
+        let p = parse_src(
+            "let a = 1; if a == 1 { print(1); } elif a == 2 { print(2); } elif a == 3 { print(3); } else { print(9); }",
+        )
+        .unwrap();
+        let conds = if_chain_conds(&p.stmts[1]);
+        assert_eq!(conds.len(), 3, "三个分支，最后一个 else 不占条件");
+        for (i, cond) in conds.iter().enumerate() {
+            assert!(
+                matches!(cond, Expr::Cmp { op: CmpOp::Eq, rhs, .. } if matches!(**rhs, Expr::Int(n, _) if n == (i as i64) + 1)),
+                "第 {i} 个分支的条件不对: {cond:?}"
+            );
+        }
+        // 最后一节挂着 else 块
+        let mut cur = &p.stmts[1];
+        for _ in 1..conds.len() {
+            match cur {
+                Stmt::If { else_body, .. } => cur = &else_body[0],
+                _ => unreachable!("elif 链应该是逐层嵌套的 if"),
+            }
+        }
+        match cur {
+            Stmt::If { else_body, .. } => {
+                assert_eq!(else_body.len(), 1);
+                assert!(matches!(&else_body[0], Stmt::Print(..)));
+            }
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn elif_cond_parens_optional() {
+        let p = parse_src("let a = 1; if (a == 1) { print(1); } elif (a == 2) { print(2); }").unwrap();
+        let conds = if_chain_conds(&p.stmts[1]);
+        assert_eq!(conds.len(), 2);
+        assert!(matches!(conds[1], Expr::Cmp { op: CmpOp::Eq, .. }));
+
+        let p = parse_src("let a = 1; if a == 1 { print(1); } elif a == 2 { print(2); }").unwrap();
+        let conds = if_chain_conds(&p.stmts[1]);
+        assert_eq!(conds.len(), 2);
+        assert!(matches!(conds[1], Expr::Cmp { op: CmpOp::Eq, .. }));
+    }
+
+    #[test]
+    fn elif_mixed_with_else_if_parsed() {
+        // `elif` 和 `else if` 混着写也认，都是同一棵树
+        let p = parse_src("let a = 1; if a == 1 { print(1); } else if a == 2 { print(2); } elif a == 3 { print(3); }").unwrap();
+        assert_eq!(if_chain_conds(&p.stmts[1]).len(), 3);
+    }
+
+    #[test]
     fn nested_conditions_mixed_parens() {
         let src = "let a = 1; \
                    if a > 0 { \
                        while a < 3 { \
-                           if (a == 1) { print(1); } else if a == 2 { print(2); } \
+                           if (a == 1) { print(1); } elif a == 2 { print(2); } \
                            a = a + 1; \
                        } \
                    } else { \
@@ -2874,4 +2972,9 @@ fn _filter_impl(v: &mut Vec<i64>, pred: Fn) -> Vec<i64> { return Vec::new(); }
         }
     }
 
+    #[test]
+    fn elif_without_if_errors() {
+        let err = parse_src("elif true { print(1); }").unwrap_err();
+        assert!(err.msg.contains("elif"), "错误信息里应该点出 elif: {}", err.msg);
+    }
 }

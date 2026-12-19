@@ -1,5 +1,5 @@
 //! 1.2.7 语法 B 级的集成测试：从源码一路走词法、语法、降级到类型推断，
-//! 覆盖 if / while / for 条件括号可选，确认老写法没被顶掉。
+//! 覆盖 if / while / for 条件括号可选和 `elif` 别名，确认老写法没被顶掉。
 
 use aero_hir::hir::HirStmt;
 use aero_hir::{lower_and_check, HircError, HirProgram};
@@ -25,7 +25,7 @@ fn frontend_err(src: &str) -> String {
     }
 }
 
-/// 数一数 `else` 里套着的 `if` 有几层
+/// 数一数 `elif` 链条有多长（每层 `else` 里套一个 `if`）
 fn if_chain_depth(stmt: &HirStmt) -> usize {
     let mut depth = 0;
     let mut cur = stmt;
@@ -45,8 +45,18 @@ fn if_chain_depth(stmt: &HirStmt) -> usize {
 }
 
 #[test]
+fn elif_chain_lowers_to_nested_if() {
+    let src = r#"
+let x = 2;
+if x == 1 { print(1); } elif x == 2 { print(2); } elif x == 3 { print(3); } else { print(4); }
+"#;
+    let hir = frontend(src);
+    assert_eq!(if_chain_depth(&hir.main.stmts[1]), 3, "三个分支加一个 else");
+}
+
+#[test]
 fn else_if_chain_still_works() {
-    // 老写法 `else if` 继续能用
+    // 老写法 `else if` 继续能用，和 `elif` 是同一棵树
     let src = r#"
 let x = 2;
 if x == 1 { print(1); } else if x == 2 { print(2); } else { print(3); }
@@ -90,7 +100,7 @@ fn nested_conditions_mixed_parens() {
 let n = 3;
 let total = 0;
 while n > 0 {
-    if (n == 1) { total = total + 1; } else if n == 2 { total = total + 2; } else { total = total + 3; }
+    if (n == 1) { total = total + 1; } elif n == 2 { total = total + 2; } else { total = total + 3; }
     n = n - 1;
 }
 for x in [1, 2] { if x > 1 { print(x); } }
@@ -117,6 +127,10 @@ fn bare_condition_is_still_checked_for_bool() {
     // 括号省掉了，但类型检查一点没松
     assert!(frontend_err("if 1 { print(1); }").contains("boolean"));
     assert!(frontend_err("let i = 0; while i { i = i + 1; }").contains("boolean"));
+    assert!(
+        frontend_err("if true { print(1); } elif 1 { print(2); }").contains("boolean"),
+        "elif 的条件也要查类型"
+    );
 }
 
 #[test]
@@ -130,4 +144,21 @@ if (P { x: 2 }).x > 0 { print(p.x); }
     let hir = frontend(src);
     // 顶层 struct 定义不进 main 语句表，第 0 条是 let，第 1 条是 if
     assert!(matches!(hir.main.stmts[1], HirStmt::If { .. }));
+}
+
+#[test]
+fn fn_body_with_elif_and_bare_conditions() {
+    let src = r#"
+fn classify(n: i64) -> i64 {
+    if n < 0 { return 0; } elif n == 0 { return 1; } else { return 2; }
+}
+print(classify(-1));
+"#;
+    let hir = frontend(src);
+    let f = hir
+        .funcs
+        .iter()
+        .find(|f| f.name == "classify")
+        .expect("没找到 classify");
+    assert_eq!(if_chain_depth(&f.body.stmts[0]), 2);
 }
