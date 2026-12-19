@@ -1,0 +1,154 @@
+// aero-csv 的测试程序。
+//
+// 跑法（在 core/aero-csv/tests 目录里）：
+//   aero run .
+// 断言失败会先打印一行 FAIL，然后 assert 中止，进程非 0 退出。
+
+fn expect_i64(got: i64, want: i64, what: str) {
+    if (got != want) {
+        print("FAIL %s: want %lld, got %lld\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_str(got: str, want: str, what: str) {
+    if (str_cmp(got, want) != 0) {
+        print("FAIL %s: want [%s], got [%s]\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_true(cond: bool, what: str) {
+    if (!cond) {
+        print("FAIL %s\n", what);
+        assert(false);
+    }
+}
+
+// 最普通的逗号分隔，最后带不带换行都要正常
+fn test_plain() {
+    let d = parse_csv("a,b,c\n1,2,3\n");
+    expect_true(csv_ok(&d), "plain parses");
+    expect_i64(csv_rows(&d), 2, "row count");
+    expect_i64(csv_cols(&d, 0), 3, "first row width");
+    expect_str(csv_cell(&d, 0, 0), "a", "header 0");
+    expect_str(csv_cell(&d, 0, 2), "c", "header 2");
+    expect_str(csv_cell(&d, 1, 1), "2", "cell 1,1");
+    expect_i64(csv_cell_count(&d), 6, "total cells");
+    // 没有结尾换行也一样
+    let d2 = parse_csv("x,y");
+    expect_i64(csv_rows(&d2), 1, "no trailing newline rows");
+    expect_str(csv_cell(&d2, 0, 1), "y", "no trailing newline cell");
+}
+
+// 空字段、行尾多一个逗号
+fn test_empty_fields() {
+    let d = parse_csv("a,,c\n,,\n");
+    expect_i64(csv_rows(&d), 2, "empty field rows");
+    expect_str(csv_cell(&d, 0, 1), "", "middle empty");
+    expect_str(csv_cell(&d, 1, 0), "", "all empty row 0");
+    expect_i64(csv_cols(&d, 1), 3, "all empty row width");
+    // 单行一个空字段
+    let one = parse_csv(",\n");
+    expect_i64(csv_cols(&one, 0), 2, "trailing comma width");
+}
+
+// 引号里有逗号
+fn test_quoted_comma() {
+    let d = parse_csv("\"Hello, world\",42\n");
+    expect_i64(csv_rows(&d), 1, "quoted comma rows");
+    expect_i64(csv_cols(&d, 0), 2, "quoted comma cols");
+    expect_str(csv_cell(&d, 0, 0), "Hello, world", "quoted comma field");
+    expect_str(csv_cell(&d, 0, 1), "42", "field after quoted");
+}
+
+// 双引号转义："" 就是一个 "
+fn test_escaped_quotes() {
+    let d = parse_csv("\"say \"\"hi\"\"\",1\n");
+    expect_i64(csv_cols(&d, 0), 2, "escaped quote cols");
+    expect_str(csv_cell(&d, 0, 0), "say \"hi\"", "escaped quotes");
+    // 整个字段就是一个引号
+    let only = parse_csv("\"\"\"\"\n");
+    expect_str(csv_cell(&only, 0, 0), "\"", "single quote field");
+}
+
+// 引号里的换行属于字段内容，不切行
+fn test_newline_in_field() {
+    let d = parse_csv("\"line1\nline2\",x\nnext,row\n");
+    expect_i64(csv_rows(&d), 2, "embedded newline rows");
+    expect_i64(csv_cols(&d, 0), 2, "embedded newline cols");
+    expect_str(csv_cell(&d, 0, 0), "line1\nline2", "embedded newline field");
+    expect_str(csv_cell(&d, 1, 0), "next", "row after embedded newline");
+}
+
+// CRLF 换行，行内换行也按 CRLF 写
+fn test_crlf() {
+    let d = parse_csv("a,b\r\nc,\"d\r\ne\"\r\n");
+    expect_i64(csv_rows(&d), 2, "crlf rows");
+    expect_str(csv_cell(&d, 0, 1), "b", "crlf cell");
+    expect_str(csv_cell(&d, 1, 1), "d\ne", "crlf inside quotes normalized");
+    // 不能把 \r 留在字段里
+    expect_i64(len(csv_cell(&d, 0, 0)), 1, "cr stripped from field");
+}
+
+// 空行跳过，不算一行
+fn test_blank_lines() {
+    let d = parse_csv("a\n\n\nb\n\n");
+    expect_i64(csv_rows(&d), 2, "blank lines skipped");
+    expect_str(csv_cell(&d, 1, 0), "b", "value after blank lines");
+    let empty = parse_csv("");
+    expect_i64(csv_rows(&empty), 0, "empty input");
+    expect_true(csv_ok(&empty), "empty input ok");
+}
+
+// 引号没闭合：ok=false，前面完整的行还在
+fn test_unterminated_quote() {
+    let d = parse_csv("a,b\n\"oops,1\n");
+    expect_true(!csv_ok(&d), "unterminated quote not ok");
+    expect_i64(csv_rows(&d), 1, "good rows survive");
+    expect_str(csv_cell(&d, 0, 0), "a", "good row kept");
+}
+
+// 原文记录：引号和字段里的换行都保留
+fn test_record_text() {
+    let d = parse_csv("a,b\n\"x\ny\",z\n");
+    expect_str(csv_record(&d, 0), "a,b", "raw record 0");
+    expect_str(csv_record(&d, 1), "\"x\ny\",z", "raw record 1");
+    expect_str(csv_record(&d, 5), "", "raw record out of range");
+    expect_str(csv_cell(&d, 5, 0), "", "cell out of range");
+    expect_i64(csv_cols(&d, 5), 0, "cols out of range");
+}
+
+// UTF-8 按字节搬，不能被截断
+fn test_utf8() {
+    let d = parse_csv("名字,年龄\n张三,18\n");
+    expect_str(csv_cell(&d, 0, 0), "名字", "utf8 header");
+    expect_str(csv_cell(&d, 1, 0), "张三", "utf8 value");
+    expect_i64(csv_cols(&d, 1), 2, "utf8 cols");
+}
+
+// 旧接口：签名不变，行为改成认引号
+fn test_legacy_helpers() {
+    expect_i64(csv_count_lines("a,b\nc,d\n"), 2, "csv_count_lines");
+    expect_i64(csv_count_lines("\"a\nb\",c\n"), 1, "csv_count_lines with embedded newline");
+    expect_str(csv_get_record("a,b\nc,d\n", 1), "c,d", "csv_get_record");
+    expect_i64(csv_count_fields("a,b,c"), 3, "csv_count_fields");
+    expect_i64(csv_count_fields("\"a,b\",c"), 2, "csv_count_fields quoted");
+    expect_i64(csv_count_fields(""), 0, "csv_count_fields empty");
+    expect_str(csv_get_field("\"a,b\",c", 0), "a,b", "csv_get_field quoted");
+    expect_str(csv_get_field("a,b,c", 2), "c", "csv_get_field");
+    expect_str(csv_get_field("a,b", 9), "", "csv_get_field out of range");
+}
+
+test_plain();
+test_empty_fields();
+test_quoted_comma();
+test_escaped_quotes();
+test_newline_in_field();
+test_crlf();
+test_blank_lines();
+test_unterminated_quote();
+test_record_text();
+test_utf8();
+test_legacy_helpers();
+print("aero-csv tests passed\n");
