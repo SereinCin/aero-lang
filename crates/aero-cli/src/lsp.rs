@@ -114,7 +114,9 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Result<String, String> {
         // assumes opening quote already consumed
         self.i += 1;
-        let mut out = String::new();
+        // 按字节收，最后一次性按 UTF-8 解码。中文一个字符 3 个字节，逐个
+        // `byte as char` 会变成 3 个拉丁字符，源码文本和偏移全乱。
+        let mut out: Vec<u8> = Vec::new();
         loop {
             let c = self.b.get(self.i).copied().ok_or("unterminated string")?;
             self.i += 1;
@@ -123,27 +125,46 @@ impl<'a> Parser<'a> {
                 b'\\' => {
                     let e = self.b.get(self.i).copied().ok_or("bad escape")?;
                     self.i += 1;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let h = self.read_hex4()?;
-                            out.push(char::from_u32(h).unwrap_or('\u{FFFD}'));
-                        }
+                    let ch = match e {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{0008}',
+                        b'f' => '\u{000C}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => self.read_unicode_escape()?,
                         _ => return Err("bad escape".to_string()),
-                    }
+                    };
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
                 c if c < 0x20 => return Err("control char in string".to_string()),
-                _ => out.push(c as char),
+                // 原样拷贝；多字节字符的后续字节也在这里跟上
+                _ => out.push(c),
             }
         }
-        Ok(out)
+        String::from_utf8(out).map_err(|_| "invalid utf-8 in string".to_string())
+    }
+    /// 读 `\uXXXX`；碰上代理对再吞一个 `\uXXXX` 拼成真正的字符。
+    fn read_unicode_escape(&mut self) -> Result<char, String> {
+        let hi = self.read_hex4()?;
+        if (0xD800..=0xDBFF).contains(&hi) {
+            if self.b.get(self.i) == Some(&b'\\') && self.b.get(self.i + 1) == Some(&b'u') {
+                let save = self.i;
+                self.i += 2;
+                let lo = self.read_hex4()?;
+                if (0xDC00..=0xDFFF).contains(&lo) {
+                    let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                    return Ok(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                }
+                self.i = save;
+            }
+            // 落单的高代理没法单独成字符
+            return Ok('\u{FFFD}');
+        }
+        Ok(char::from_u32(hi).unwrap_or('\u{FFFD}'))
     }
     fn read_hex4(&mut self) -> Result<u32, String> {
         if self.i + 4 > self.b.len() {
@@ -316,13 +337,15 @@ fn jstr_str(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Compile `source` and turn the first reported [`aero_ir::AeroError`] (if any)
-/// into an LSP diagnostic. Line/col are 1-based in Aero -> 0-based in LSP.
+/// into an LSP diagnostic. Line/col are 1-based in Aero -> 0-based in LSP, and
+/// the compiler's column is a byte offset, so it has to be converted to a
+/// UTF-16 column before it reaches the editor.
 fn diagnostics_for(source: &str) -> Vec<String> {
     match aero_ir::check_source(source) {
         Ok(()) => Vec::new(),
         Err(e) => {
             let line = e.line.saturating_sub(1);
-            let col = e.col.saturating_sub(1);
+            let col = byte_col_to_utf16(source, e.line.max(1), e.col).saturating_sub(1);
             let mut diag = String::new();
             diag.push_str("{\"range\":{\"start\":{\"line\":");
             diag.push_str(&line.to_string());
@@ -455,7 +478,7 @@ fn skip_ws(src: &str, mut i: usize) -> usize {
     i
 }
 
-/// 1-based (line, col) of byte `off` in `src`.
+/// 1-based (line, col) of byte `off` in `src`. 列按 UTF-16 码元算，跟 LSP 对齐。
 fn line_col_of(src: &str, off: usize) -> (u32, u32) {
     let mut line = 1u32;
     let mut last_nl = 0usize;
@@ -468,34 +491,92 @@ fn line_col_of(src: &str, off: usize) -> (u32, u32) {
             last_nl = i + 1;
         }
     }
-    (line, (off.saturating_sub(last_nl) + 1) as u32)
+    let cut = floor_boundary(src, off).max(last_nl);
+    (line, utf16_len(&src[last_nl..cut]) as u32 + 1)
+}
+
+/// UTF-16 码元个数。LSP 的 `character` 就是这个单位，不是字节数，也不是
+/// `chars().count()`（emoji 这类补充平面字符占两个码元）。
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// 把 `i` 退到最近的字符边界，顺手钳到字符串长度内，避免切片崩。
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    if i > s.len() {
+        i = s.len();
+    }
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// 第 `line` 行（1 基）的字节区间 `[start, end)`，`end` 不含换行符。
+fn line_bounds(src: &str, line: u32) -> (usize, usize) {
+    let bytes = src.as_bytes();
+    let mut start = 0usize;
+    let mut cur = 1u32;
+    let mut i = 0usize;
+    while i < bytes.len() && cur < line {
+        if bytes[i] == b'\n' {
+            cur += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let end = src[start..].find('\n').map(|k| start + k).unwrap_or(src.len());
+    (start, end)
+}
+
+/// 把词法器给的 1 基字节列换成 1 基 UTF-16 列。
+fn byte_col_to_utf16(src: &str, line: u32, byte_col: u32) -> u32 {
+    let (start, end) = line_bounds(src, line.max(1));
+    let text = &src[start..end];
+    let cut = floor_boundary(text, (byte_col as usize).saturating_sub(1));
+    utf16_len(&text[..cut]) as u32 + 1
+}
+
+/// LSP 里的 0-based 行 + UTF-16 列 → 源码字节偏移。
+fn pos_to_offset(source: &str, line: u32, character: u32) -> usize {
+    let (start, end) = line_bounds(source, line + 1);
+    let mut units = 0usize;
+    for (i, c) in source[start..end].char_indices() {
+        if units >= character as usize {
+            return start + i;
+        }
+        units += c.len_utf16();
+    }
+    end
 }
 
 fn walk_stmt(s: &Stmt, syms: &mut Vec<Sym>, src: &str) {
+    // 词法器给的列是字节列，LSP 要 UTF-16 列，统一在这里换，免得各处分头处理
+    let p = |line: u32, col: u32| byte_col_to_utf16(src, line, col);
     match s {
         Stmt::Pub(inner, _) => walk_stmt(inner, syms, src),
         Stmt::FnDef { name, type_params, params, ret, span, body, .. } => {
-            syms.push(sym(name, SymKind::Function, span.start, span.end, span.line, span.col, fn_detail(name, type_params, params, ret), "function"));
-            for (p, pt) in params {
+            syms.push(sym(name, SymKind::Function, span.start, span.end, span.line, p(span.line, span.col), fn_detail(name, type_params, params, ret), "function"));
+            for (pn, pt) in params {
                 let ps = pt.span();
-                syms.push(sym(p, SymKind::Variable, ps.start, ps.end, ps.line, ps.col, format!("param {p}: {}", type_to_str(pt)), "parameter"));
+                syms.push(sym(pn, SymKind::Variable, ps.start, ps.end, ps.line, p(ps.line, ps.col), format!("param {pn}: {}", type_to_str(pt)), "parameter"));
             }
             collect_body_locals(body, syms, src);
         }
         Stmt::StructDef { name, span, .. } => {
-            syms.push(sym(name, SymKind::Struct, span.start, span.end, span.line, span.col, format!("struct {name}"), "struct"));
+            syms.push(sym(name, SymKind::Struct, span.start, span.end, span.line, p(span.line, span.col), format!("struct {name}"), "struct"));
         }
         Stmt::UnionDef { name, span, .. } => {
-            syms.push(sym(name, SymKind::Union, span.start, span.end, span.line, span.col, format!("union {name}"), "union"));
+            syms.push(sym(name, SymKind::Union, span.start, span.end, span.line, p(span.line, span.col), format!("union {name}"), "union"));
         }
         Stmt::EnumDef { name, variants, span, .. } => {
-            syms.push(sym(name, SymKind::Enum, span.start, span.end, span.line, span.col, format!("enum {name}"), "enum"));
+            syms.push(sym(name, SymKind::Enum, span.start, span.end, span.line, p(span.line, span.col), format!("enum {name}"), "enum"));
             for v in variants {
-                syms.push(sym(&v.name, SymKind::Variant, v.span.start, v.span.end, v.span.line, v.span.col, format!("{name}::{}", v.name), "enum variant"));
+                syms.push(sym(&v.name, SymKind::Variant, v.span.start, v.span.end, v.span.line, p(v.span.line, v.span.col), format!("{name}::{}", v.name), "enum variant"));
             }
         }
         Stmt::TraitDef { name, methods, span, .. } => {
-            syms.push(sym(name, SymKind::Trait, span.start, span.end, span.line, span.col, format!("trait {name}"), "trait"));
+            syms.push(sym(name, SymKind::Trait, span.start, span.end, span.line, p(span.line, span.col), format!("trait {name}"), "trait"));
             for m in methods {
                 let ps: Vec<String> = m.params.iter().map(|(n, t)| format!("{n}: {}", type_to_str(t))).collect();
                 let detail = format!(
@@ -504,21 +585,21 @@ fn walk_stmt(s: &Stmt, syms: &mut Vec<Sym>, src: &str) {
                     ps.join(", "),
                     m.ret.as_ref().map(type_to_str).unwrap_or_else(|| "()".to_string())
                 );
-                syms.push(sym(&m.name, SymKind::Function, m.span.start, m.span.end, m.span.line, m.span.col, detail, &format!("trait method of {name}")));
+                syms.push(sym(&m.name, SymKind::Function, m.span.start, m.span.end, m.span.line, p(m.span.line, m.span.col), detail, &format!("trait method of {name}")));
             }
         }
         Stmt::ImplBlock { type_name, methods, .. } => {
             for mstmt in methods {
                 if let Stmt::FnDef { name, type_params, params, ret, span, .. } = mstmt {
-                    syms.push(sym(name, SymKind::Function, span.start, span.end, span.line, span.col, fn_detail(name, type_params, params, ret), &format!("method of {type_name}")));
+                    syms.push(sym(name, SymKind::Function, span.start, span.end, span.line, p(span.line, span.col), fn_detail(name, type_params, params, ret), &format!("method of {type_name}")));
                 }
             }
         }
         Stmt::ConstDef { name, span, .. } => {
-            syms.push(sym(name, SymKind::Const, span.start, span.end, span.line, span.col, format!("const {name}"), "constant"));
+            syms.push(sym(name, SymKind::Const, span.start, span.end, span.line, p(span.line, span.col), format!("const {name}"), "constant"));
         }
         Stmt::ModDef { name, items, span, .. } => {
-            syms.push(sym(name, SymKind::Module, span.start, span.end, span.line, span.col, format!("mod {name}"), "module"));
+            syms.push(sym(name, SymKind::Module, span.start, span.end, span.line, p(span.line, span.col), format!("mod {name}"), "module"));
             walk_stmts(items, syms, src);
         }
         Stmt::Let { name, ty_ann, span, .. } => {
@@ -569,20 +650,6 @@ fn collect_body_locals(stmts: &[Stmt], syms: &mut Vec<Sym>, src: &str) {
 }
 
 // --- position helpers (LSP line/char are 0-based) ---
-
-fn pos_to_offset(source: &str, line: u32, character: u32) -> usize {
-    let bytes = source.as_bytes();
-    let mut off = 0usize;
-    let mut cur = 0u32;
-    while off < bytes.len() && cur < line {
-        if bytes[off] == b'\n' {
-            cur += 1;
-        }
-        off += 1;
-    }
-    let line_end = source[off..].find('\n').map(|i| off + i).unwrap_or(source.len());
-    (off + character as usize).min(line_end)
-}
 
 fn is_id_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -708,8 +775,9 @@ fn handle_definition(source: &str, line: u32, character: u32, uri: &str) -> Stri
     let syms = index_source(source);
     if let Some(w) = word_at(source, off) {
         if let Some(s) = syms.iter().find(|x| x.name == w) {
+            // 列号已经是 UTF-16 列；名字长度也得按 UTF-16 算，不能再拿字节数
             let start_char = s.col.saturating_sub(1);
-            let end_char = start_char + s.name.len() as u32;
+            let end_char = start_char + utf16_len(&s.name) as u32;
             return format!(
                 "\"uri\":{},\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
                 jstr(uri),
