@@ -15,12 +15,13 @@ use std::process::Command;
 use std::sync::Once;
 
 use inkwell::context::Context;
-use inkwell::module::Module;
+use inkwell::module::{Linkage, Module};
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
 };
-use inkwell::OptimizationLevel;
+use inkwell::values::FunctionValue;
+use inkwell::{AddressSpace, IntPredicate, OptimizationLevel};
 
 use crate::AeroError;
 
@@ -141,6 +142,92 @@ fn is_macho_triple(triple: &str) -> bool {
     triple.contains("darwin") || triple.contains("apple")
 }
 
+/// 把 codegen 里按 Windows CRT 名字声明的 libc 符号换成目标平台的名字。
+///
+/// codegen 只生成一份 IR，`snprintf` 一律写成 `_snprintf`，环境变量写入一律走
+/// `_putenv_s`，这两个都是 Windows CRT 的导出名。Windows 目标原样保留，其它平台：
+/// - `_snprintf` 换成 `snprintf`。glibc/bionic 直接有这个符号；Mach-O 后端会给
+///   每个符号加下划线，IR 里写 `snprintf` 生成的正好就是 libSystem 的 `_snprintf`
+/// - `_putenv_s` 换成 `aero_putenv_s`，顺手补一个 setenv/unsetenv 的小壳，
+///   语义对齐（value 是空串就删变量）
+///
+/// freestanding（`*-none`）目标跳过，那里的 libc 由内核自己提供。
+pub(crate) fn retarget_crt_symbols(module: &Module, target: &str) {
+    if target.contains("windows") || is_freestanding_triple(target) {
+        return;
+    }
+    if let Some(f) = module.get_function("_snprintf") {
+        f.as_global_value().set_name("snprintf");
+    }
+    if let Some(f) = module.get_function("_putenv_s") {
+        build_putenv_shim(module, f);
+    }
+}
+
+/// 给 `_putenv_s(name, value)` 拼一个 setenv/unsetenv 的替身。
+///
+/// internal 链接属性是有意选的：每个目标文件里都可能带一份这个壳，internal 保证
+/// 链接时不会跟别的对象撞名，也不会进动态符号表。
+fn build_putenv_shim(module: &Module, f: FunctionValue<'_>) {
+    let context = module.get_context();
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let i8_ptr_ty = context.ptr_type(AddressSpace::from(0u16));
+    f.as_global_value().set_name("aero_putenv_s");
+    f.set_linkage(Linkage::Internal);
+    let setenv_ty = i32_ty.fn_type(&[i8_ptr_ty.into(), i8_ptr_ty.into(), i32_ty.into()], false);
+    let setenv = module
+        .get_function("setenv")
+        .unwrap_or_else(|| module.add_function("setenv", setenv_ty, None));
+    let unsetenv_ty = i32_ty.fn_type(&[i8_ptr_ty.into()], false);
+    let unsetenv = module
+        .get_function("unsetenv")
+        .unwrap_or_else(|| module.add_function("unsetenv", unsetenv_ty, None));
+
+    let name = f.get_nth_param(0).unwrap().into_pointer_value();
+    let value = f.get_nth_param(1).unwrap().into_pointer_value();
+    let builder = context.create_builder();
+    let entry = context.append_basic_block(f, "entry");
+    let set_bb = context.append_basic_block(f, "set");
+    let unset_bb = context.append_basic_block(f, "unset");
+    // 空串在 _putenv_s 里是"删掉这个变量"，跟 setenv 设成空值不是一回事
+    builder.position_at_end(entry);
+    let first = builder
+        .build_load(i8_ty, value, "first_byte")
+        .unwrap()
+        .into_int_value();
+    let empty = builder
+        .build_int_compare(IntPredicate::EQ, first, i8_ty.const_zero(), "is_empty")
+        .unwrap();
+    builder
+        .build_conditional_branch(empty, unset_bb, set_bb)
+        .unwrap();
+
+    builder.position_at_end(set_bb);
+    let rc = builder
+        .build_call(
+            setenv,
+            &[name.into(), value.into(), i32_ty.const_int(1, false).into()],
+            "setenv",
+        )
+        .unwrap()
+        .try_as_basic_value()
+        .basic()
+        .unwrap()
+        .into_int_value();
+    builder.build_return(Some(&rc)).unwrap();
+
+    builder.position_at_end(unset_bb);
+    let rc = builder
+        .build_call(unsetenv, &[name.into()], "unsetenv")
+        .unwrap()
+        .try_as_basic_value()
+        .basic()
+        .unwrap()
+        .into_int_value();
+    builder.build_return(Some(&rc)).unwrap();
+}
+
 /// Host target triple (detected from compile-time constants).
 ///
 /// The GNU-vs-MSVC and apple-vs-Linux vendor strings matter: the object file
@@ -187,22 +274,10 @@ fn emit_object(module: &Module, obj_path: &Path, opt: OptLevel, triple_str: &str
     if std::env::var("AERO_AOT_DEBUG").is_ok() {
         eprintln!("[aot-dbg] from_triple done");
     }
-    // Mach-O symbol naming: LLVM prepends an underscore to every exported
-    // global on Darwin. The codegen emits the Windows CRT name `_snprintf`;
-    // on Mach-O that would become `__snprintf`, but libSystem only exports
-    // `_snprintf` (the C name `snprintf` + prefix). Rename it to `snprintf` so
-    // the emitted Mach-O symbol is `_snprintf`, resolving against libSystem.
-    //
-    // Android NDK clang with --target=aarch64-linux-androidXX does NOT auto-link
-    // bionic libc (the --defsym fallback needs snprintf to already be in the
-    // symbol table, which it isn't without an explicit -lc). Renaming in IR
-    // means the linker resolves snprintf directly from bionic, no --defsym
-    // needed. The same trick works for both targets.
-    if is_macho_triple(triple_str) || triple_str.contains("android") {
-        if let Some(f) = module.get_function("_snprintf") {
-            f.as_global_value().set_name("snprintf");
-        }
-    }
+    // libc 符号改名：codegen 只有一份 IR，snprintf 和环境变量写入都按 Windows CRT
+    // 的名字写死，落到别的平台要在写对象之前换成当地 libc 认得的名字，否则对象里
+    // 会留下解析不了的 `_snprintf` / `_putenv_s`。
+    retarget_crt_symbols(module, triple_str);
     // Only pass host CPU/features when the triple targets the host arch; a foreign
     // arch (e.g. aarch64 from an x86_64 host) has no valid host-CPU mapping, so
     // LLVM falls back to the target's generic CPU ("") for codegen.
@@ -372,14 +447,11 @@ fn host_can_link_target(target: &str) -> Result<(), AeroError> {
 /// `.so`/`.dll`/`.dylib`); `extra_args` are appended verbatim (used for
 /// cross-toolchains, e.g. NDK, or custom linker scripts / entry points).
 ///
-/// Host-specific link-time hacks (COFF `-Wl,--stack,67108864`, ELF
-/// `-Wl,--defsym=_snprintf=snprintf`) are **skipped** for freestanding
-/// targets — neither has any meaning without a CRT.
+/// Host-specific link-time hacks (COFF `-Wl,--stack,67108864`) are **skipped**
+/// for freestanding targets — it has no meaning without a CRT.
 ///
-/// Platform adjustments driven by `target`:
-/// - COFF (Windows): add `-Wl,--stack,67108864` (large main-thread stack reserve).
-/// - ELF (Linux/Android): the codegen emits the Windows CRT name `_snprintf`;
-///   bionic/glibc export `snprintf`, so `--defsym=_snprintf=snprintf` aliases it.
+/// `_snprintf` / `_putenv_s` are not handled here: [`emit_object`] renames them
+/// to the target's libc names before the object is written.
 fn link(
     obj_path: &Path,
     out_path: &Path,
@@ -432,19 +504,6 @@ fn link(
         // recursive code robust without changing the language semantics.
         // Skipped for freestanding: bare-metal kernels manage stacks manually.
         cmd.arg("-Wl,--stack,67108864");
-    } else if !freestanding
-        && target.contains("linux")
-        && !target.contains("android")
-        && !is_macho_triple(target)
-    {
-        // The string-runtime calls `_snprintf` (the Windows CRT export name). On
-        // ELF targets the symbol is `snprintf`; alias it so Linux .so and
-        // executable links resolve (GNU ld / lld both support --defsym).
-        // Mach-O and Android are excluded: both rename `_snprintf` to `snprintf`
-        // in emit_object, so the emitted symbol matches libSystem / bionic
-        // directly and no alias is needed.
-        // Skipped for freestanding: `_snprintf` won't be emitted there at all.
-        cmd.arg("-Wl,--defsym=_snprintf=snprintf");
     }
     let out = cmd
         .output()
@@ -874,6 +933,37 @@ mod tests {
             assert!(!has_double_underscored, "{t}: `_snprintf` was not renamed to `snprintf` (found `__snprintf`)");
             let _ = module;
         }
+    }
+
+    /// Linux 上不能再出现 Windows CRT 的 `_snprintf` / `_putenv_s`：glibc 两个都没有，
+    /// JIT 解析不到会重定位成 0（段错误），AOT 链接会报 undefined reference。
+    #[test]
+    fn elf_object_has_no_windows_crt_names() {
+        let src = "let s = format(\"%d\", 41 + 1);\nprint(\"%s\\n\", s);\nset_env(\"AERO_ELF_SYMBOL_TEST\", \"1\");\n";
+        let context = Context::create();
+        let module =
+            crate::compile_pipeline_emit(&context, src, None, false, None, false).expect("pipeline");
+        let tmp = std::env::temp_dir().join("aero_linux_crt_names_test.o");
+        emit_object(&module, &tmp, OptLevel::O2, "x86_64-unknown-linux-gnu").expect("object emit");
+        let bytes = std::fs::read(&tmp).unwrap_or_default();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            bytes.len() > 4 && &bytes[0..4] == b"\x7fELF",
+            "object is not ELF ({} bytes)",
+            bytes.len()
+        );
+        assert!(
+            !bytes.windows(10).any(|w| w == b"_snprintf\0"),
+            "`_snprintf` must be renamed to `snprintf` for ELF"
+        );
+        assert!(
+            !bytes.windows(10).any(|w| w == b"_putenv_s\0"),
+            "`_putenv_s` must not reach the object on ELF (glibc has no such symbol)"
+        );
+        assert!(
+            bytes.windows(9).any(|w| w == b"snprintf\0"),
+            "`snprintf` missing from ELF object"
+        );
     }
 
     /// M2: a `#[py_export]` function with a `String` (bytes) parameter/return must
