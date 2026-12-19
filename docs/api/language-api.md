@@ -424,10 +424,22 @@ fn tcp_create() -> TcpSocket
 fn tcp_connect(sock: &TcpSocket, ip: str, port: i32) -> i32
 fn tcp_send(sock: &TcpSocket, data: str) -> i32
 fn tcp_recv(sock: &TcpSocket, bufsize: i64) -> str
+fn tcp_last_error() -> i32
 fn tcp_close(sock: &TcpSocket) -> void
 ```
 
 **只有客户端能力**：本包未提供 `bind` / `listen` / `accept`，无法直接做 TCP 服务端。
+
+`tcp_connect` 的 `ip` 是点分十进制字符串，不做 DNS。连上返回 0，失败返回
+错误码（Linux 是 errno，Windows 是 WSA 的错误码），同一份错误码也能用
+`tcp_last_error()` 再取一次。`tcp_send` 返回真正写出去的字节数，出错返回 -1，
+Linux 下带了 `MSG_NOSIGNAL`，连接断了只会拿到 -1 而不是进程被 SIGPIPE 干掉。
+`tcp_recv` 一次最多收 `bufsize` 字节，对端关连接和出错都返回空串，要区分就紧接着
+看 `tcp_last_error()`。
+
+Linux / macOS 走 POSIX socket，不需要 `[link] libs`。Windows 的 Winsock 实现
+留在包的 `src/winsock.aero`，用它的时候覆盖成 `src/lib.aero`，并在 `Aero.toml`
+里加回 `[link] libs = ["ws2_32"]`。两个文件的接口和行为保持一致。
 
 ### aero-regex（POSIX regex FFI，1.2.0）
 
