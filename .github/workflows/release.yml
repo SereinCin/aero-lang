@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to (re)compute SHA256SUMS for (e.g. v1.2.0)"
+        description: "Release tag to (re)compute SHA256SUMS for (defaults to the checked-in version)"
         required: false
         default: "v1.2.6"
 
@@ -26,8 +26,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # 版本号只有根 Cargo.toml 一个来源。构建之前先把这个数对一遍：README 的下载
+  # 地址、Windows 安装脚本的标题、Dockerfile 的 ARG 有没有跟上。这一步不需要
+  # LLVM，几秒钟跑完，错了就别往下浪费一小时编译。
+  version:
+    name: version-consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every version string must derive from Cargo.toml
+        run: sh scripts/version.sh --check
+
   build:
     name: ${{ matrix.name }}
+    needs: version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -146,6 +158,11 @@ jobs:
         env:
           AERO_LINKER: ${{ matrix.linker }}
         run: cargo build --release
+
+      # 编出来的二进制也必须报同一个版本号，不然装完什么都对不上。
+      - name: The binary reports the Cargo.toml version
+        if: matrix.os == 'ubuntu-latest'
+        run: sh scripts/version.sh --check --aero target/release/aero
 
       - name: Stage Linux package
         if: matrix.os == 'ubuntu-latest'
