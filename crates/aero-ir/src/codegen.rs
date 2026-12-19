@@ -2069,8 +2069,89 @@ fn union_payload_size(
         .unwrap_or(8)
 }
 
-/// Aero-level size estimate (in bytes) of a type's LLVM layout. Mirrors how the
-/// types above are laid out: scalars by width, aggregates as the sum of their parts.
+/// Round `value` up to the next multiple of `align` (a power of two).
+fn align_up(value: u64, align: u64) -> u64 {
+    (value + align - 1) & !(align - 1)
+}
+
+/// ABI alignment (in bytes) of a type's LLVM layout. Aggregates take the
+/// strictest alignment of their fields; arrays inherit their element alignment.
+/// `subst` resolves generic parameters (and nested generic instance args).
+fn aero_align(
+    ty: &Ty,
+    structs: &[HirStructDef],
+    unions: &[HirUnionDef],
+    enums: &[HirEnumDef],
+    subst: &HashMap<String, Ty>,
+) -> u64 {
+    match ty {
+        Ty::Bool => 1,
+        Ty::I32 | Ty::F32 | Ty::Char => 4,
+        Ty::I64 | Ty::F64 | Ty::Str => 8,
+        Ty::Array(elem, _) | Ty::Tensor { elem, .. } => {
+            aero_align(elem, structs, unions, enums, subst)
+        }
+        Ty::Tuple(elems) => elems
+            .iter()
+            .map(|t| aero_align(t, structs, unions, enums, subst))
+            .max()
+            .unwrap_or(1),
+        Ty::Struct(name) => match structs.iter().find(|s| s.name == *name) {
+            Some(def) => def
+                .fields
+                .iter()
+                .map(|(_, t)| aero_align(t, structs, unions, enums, subst))
+                .max()
+                .unwrap_or(1),
+            None => 8,
+        },
+        Ty::StructGeneric { name, args } => match structs.iter().find(|s| s.name == *name) {
+            Some(def) => {
+                let merged = instance_subst(&def.type_params, args, subst);
+                def.fields
+                    .iter()
+                    .map(|(_, t)| aero_align(t, structs, unions, enums, &merged))
+                    .max()
+                    .unwrap_or(1)
+            }
+            None => 8,
+        },
+        // Unions are flat `[N x i8]` buffers, so LLVM aligns them to 1 byte.
+        Ty::Union(_) => 1,
+        // Enums are `{ i64 tag, [N x i8] payload }`.
+        Ty::Enum(_) | Ty::EnumGeneric { .. } => 8,
+        // Vec/String are `{ i8*, i64, i64 }`, Box/refs/pointers are one pointer,
+        // `dyn Trait` is a two-pointer fat value: all 8-byte aligned.
+        _ => 8,
+    }
+}
+
+/// ABI size (in bytes) of an LLVM struct whose fields appear in declaration
+/// order: each field starts at the next multiple of its own alignment and the
+/// whole struct is padded up to its strictest alignment.
+fn aggregate_size<'a, I>(
+    fields: I,
+    structs: &[HirStructDef],
+    unions: &[HirUnionDef],
+    enums: &[HirEnumDef],
+    subst: &HashMap<String, Ty>,
+) -> u64
+where
+    I: IntoIterator<Item = &'a Ty>,
+{
+    let mut size = 0u64;
+    let mut align = 1u64;
+    for field in fields {
+        let field_align = aero_align(field, structs, unions, enums, subst);
+        align = align.max(field_align);
+        size = align_up(size, field_align) + aero_size(field, structs, unions, enums, subst);
+    }
+    align_up(size, align)
+}
+
+/// ABI size (in bytes) of a type's LLVM layout. Struct and tuple fields are
+/// aligned and padded exactly like LLVM lays them out, so the result is safe to
+/// use for `Vec` element strides, `memcpy` lengths and heap allocation sizes.
 /// `subst` resolves generic parameters (and nested generic instance args).
 fn aero_size(
     ty: &Ty,
@@ -2083,21 +2164,22 @@ fn aero_size(
         Ty::I32 | Ty::F32 | Ty::Char => 4,
         Ty::I64 | Ty::F64 | Ty::Str => 8,
         Ty::Bool => 1,
+        // LLVM arrays use the element's allocation size as their stride, which
+        // is exactly `aero_size(elem)` (tail padding included).
         Ty::Array(elem, n) => aero_size(elem, structs, unions, enums, subst) * (*n as u64),
-        Ty::Tuple(elems) => elems
-            .iter()
-            .map(|t| aero_size(t, structs, unions, enums, subst))
-            .sum(),
+        Ty::Tuple(elems) => aggregate_size(elems.iter(), structs, unions, enums, subst),
         Ty::Tensor { elem, shape } => {
             let total: u64 = shape.iter().map(|d| *d as u64).product();
             aero_size(elem, structs, unions, enums, subst) * total
         }
         Ty::Struct(name) => match structs.iter().find(|s| s.name == *name) {
-            Some(def) => def
-                .fields
-                .iter()
-                .map(|(_, t)| aero_size(t, structs, unions, enums, subst))
-                .sum(),
+            Some(def) => aggregate_size(
+                def.fields.iter().map(|(_, t)| t),
+                structs,
+                unions,
+                enums,
+                subst,
+            ),
             None => 8,
         },
         Ty::Union(name) => match unions.iter().find(|u| u.name == *name) {
@@ -2108,28 +2190,36 @@ fn aero_size(
             match structs.iter().find(|s| s.name == *name) {
                 Some(def) => {
                     let merged = instance_subst(&def.type_params, args, subst);
-                    def.fields
-                        .iter()
-                        .map(|(_, t)| aero_size(t, structs, unions, enums, &merged))
-                        .sum()
+                    aggregate_size(
+                        def.fields.iter().map(|(_, t)| t),
+                        structs,
+                        unions,
+                        enums,
+                        &merged,
+                    )
                 }
                 None => 8,
             }
         }
         Ty::Enum(name) => match enums.iter().find(|e| e.name == *name) {
-            Some(def) => match enum_payload_ty(def, structs, unions, enums, subst) {
-                Some(p) => 8 + aero_size(&p, structs, unions, enums, subst),
-                None => 16,
-            },
+            Some(def) => {
+                let payload = match enum_payload_ty(def, structs, unions, enums, subst) {
+                    Some(p) => aero_size(&p, structs, unions, enums, subst),
+                    None => 8,
+                };
+                // `{ i64, [N x i8] }`, padded to the struct's 8-byte alignment.
+                align_up(8 + payload, 8)
+            }
             None => 16,
         },
         Ty::EnumGeneric { name, args } => match enums.iter().find(|e| e.name == *name) {
             Some(def) => {
                 let merged = instance_subst(&def.type_params, args, subst);
-                match enum_payload_ty(def, structs, unions, enums, &merged) {
-                    Some(p) => 8 + aero_size(&p, structs, unions, enums, &merged),
-                    None => 16,
-                }
+                let payload = match enum_payload_ty(def, structs, unions, enums, &merged) {
+                    Some(p) => aero_size(&p, structs, unions, enums, &merged),
+                    None => 8,
+                };
+                align_up(8 + payload, 8)
             }
             None => 16,
         },
@@ -11229,5 +11319,176 @@ _ => {
             HirExpr::CharLit(..) => Ty::Char,
             other => self.expr_ty(other).unwrap_or(Ty::I64),
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn sp() -> Span {
+        Span {
+            line: 1,
+            col: 1,
+            start: 0,
+            end: 0,
+        }
+    }
+
+    fn sdef(name: &str, fields: &[(&str, Ty)]) -> HirStructDef {
+        HirStructDef {
+            name: name.to_string(),
+            type_params: Vec::new(),
+            fields: fields
+                .iter()
+                .map(|(n, t)| (n.to_string(), t.clone()))
+                .collect(),
+            span: sp(),
+        }
+    }
+
+    fn edef(name: &str, variants: &[(&str, Option<Ty>)]) -> HirEnumDef {
+        HirEnumDef {
+            name: name.to_string(),
+            type_params: Vec::new(),
+            variants: variants
+                .iter()
+                .map(|(n, t)| (n.to_string(), t.clone()))
+                .collect(),
+            span: sp(),
+        }
+    }
+
+    /// 用 LLVM 自己的 DataLayout 算实际字节数，作为 `aero_size` 的参照。
+    fn llvm_size(ty: &Ty, structs: &[HirStructDef], enums: &[HirEnumDef]) -> u64 {
+        let ctx = Context::create();
+        let t = llvm_ty(&ctx, ty, sp(), &HashMap::new(), structs, &[], enums).unwrap();
+        // x86_64 SysV 的 DataLayout，和代码生成假设的 8 字节指针一致。
+        let data = inkwell::targets::TargetData::create(
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        );
+        match t {
+            BasicTypeEnum::StructType(s) => data.get_abi_size(&s),
+            BasicTypeEnum::ArrayType(a) => data.get_abi_size(&a),
+            BasicTypeEnum::IntType(i) => data.get_abi_size(&i),
+            BasicTypeEnum::FloatType(f) => data.get_abi_size(&f),
+            BasicTypeEnum::PointerType(p) => data.get_abi_size(&p),
+            BasicTypeEnum::VectorType(v) => data.get_abi_size(&v),
+            _ => panic!("unsupported LLVM type"),
+        }
+    }
+
+    #[test]
+    fn mixed_bool_i32_struct_is_padded() {
+        let defs = [sdef("Mixed", &[("flag", Ty::Bool), ("n", Ty::I32)])];
+        let ty = Ty::Struct("Mixed".to_string());
+        // bool 占 1 字节，i32 要按 4 对齐，所以中间补 3 字节，整体 8 字节。
+        assert_eq!(aero_align(&ty, &defs, &[], &[], &HashMap::new()), 4);
+        assert_eq!(aero_size(&ty, &defs, &[], &[], &HashMap::new()), 8);
+
+        // 纯 bool / 纯 i32 的布局不受影响。
+        let only_bool = [sdef("B", &[("v", Ty::Bool)])];
+        let only_i32 = [sdef("I", &[("v", Ty::I32)])];
+        assert_eq!(
+            aero_size(&Ty::Struct("B".into()), &only_bool, &[], &[], &HashMap::new()),
+            1
+        );
+        assert_eq!(
+            aero_size(&Ty::Struct("I".into()), &only_i32, &[], &[], &HashMap::new()),
+            4
+        );
+    }
+
+    #[test]
+    fn nested_struct_offsets_follow_abi() {
+        let defs = [
+            sdef("Mixed", &[("flag", Ty::Bool), ("n", Ty::I32)]),
+            sdef(
+                "Nested",
+                &[("inner", Ty::Struct("Mixed".into())), ("tail", Ty::Bool)],
+            ),
+            // bool、i64、i32 混合：i64 前补 7 字节，末尾补到 8 的倍数。
+            sdef(
+                "Spread",
+                &[("flag", Ty::Bool), ("wide", Ty::I64), ("n", Ty::I32)],
+            ),
+        ];
+        let mixed = Ty::Struct("Mixed".into());
+        let nested = Ty::Struct("Nested".into());
+        let spread = Ty::Struct("Spread".into());
+
+        assert_eq!(aero_size(&mixed, &defs, &[], &[], &HashMap::new()), 8);
+        // Mixed 本身 8 字节对齐 4，tail 放在偏移 8，整体补到 12。
+        assert_eq!(aero_align(&nested, &defs, &[], &[], &HashMap::new()), 4);
+        assert_eq!(aero_size(&nested, &defs, &[], &[], &HashMap::new()), 12);
+        assert_eq!(aero_align(&spread, &defs, &[], &[], &HashMap::new()), 8);
+        assert_eq!(aero_size(&spread, &defs, &[], &[], &HashMap::new()), 24);
+    }
+
+    #[test]
+    fn aero_size_matches_llvm_layout() {
+        let structs = [
+            sdef("Mixed", &[("flag", Ty::Bool), ("n", Ty::I32)]),
+            sdef(
+                "Nested",
+                &[("inner", Ty::Struct("Mixed".into())), ("tail", Ty::Bool)],
+            ),
+            sdef(
+                "Spread",
+                &[("flag", Ty::Bool), ("wide", Ty::I64), ("n", Ty::I32)],
+            ),
+        ];
+        let enums = [
+            edef("Unit", &[("A", None), ("B", None)]),
+            edef("BoolEnum", &[("A", None), ("B", Some(Ty::Bool))]),
+            edef(
+                "StructEnum",
+                &[("A", None), ("B", Some(Ty::Struct("Mixed".into())))],
+            ),
+        ];
+        let mixed = Ty::Struct("Mixed".into());
+        let cases = [
+            Ty::Bool,
+            Ty::I32,
+            Ty::I64,
+            mixed.clone(),
+            Ty::Struct("Nested".into()),
+            Ty::Struct("Spread".into()),
+            Ty::Tuple(vec![Ty::Bool, Ty::I32]),
+            Ty::Tuple(vec![Ty::I32, Ty::Bool, Ty::I64]),
+            Ty::Array(Box::new(mixed.clone()), 3),
+            Ty::Tensor {
+                elem: Box::new(mixed.clone()),
+                shape: vec![2, 3],
+            },
+            Ty::Vec(Box::new(mixed.clone())),
+            Ty::Enum("Unit".into()),
+            Ty::Enum("BoolEnum".into()),
+            Ty::Enum("StructEnum".into()),
+        ];
+        for ty in &cases {
+            assert_eq!(
+                aero_size(ty, &structs, &[], &enums, &HashMap::new()),
+                llvm_size(ty, &structs, &enums),
+                "aero_size 与 LLVM 布局不一致: {ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn vec_element_stride_uses_padded_size() {
+        let defs = [sdef("Mixed", &[("flag", Ty::Bool), ("n", Ty::I32)])];
+        let mixed = Ty::Struct("Mixed".into());
+        let stride = aero_size(&mixed, &defs, &[], &[], &HashMap::new());
+        // 旧实现把字段大小直接相加，得到 5；Vec 按 5 分配/搬运就踩坏了堆。
+        assert_eq!(stride, 8);
+        assert_ne!(
+            stride,
+            aero_size(&Ty::Bool, &defs, &[], &[], &HashMap::new())
+                + aero_size(&Ty::I32, &defs, &[], &[], &HashMap::new())
+        );
+        // 数组元素步长同样跟着结构体的 ABI 大小走。
+        let arr = Ty::Array(Box::new(mixed), 2);
+        assert_eq!(aero_size(&arr, &defs, &[], &[], &HashMap::new()), 16);
     }
 }
