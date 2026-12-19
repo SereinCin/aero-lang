@@ -205,7 +205,7 @@ asm("", "~{memory}");           // 编译屏障（bench 使用）
 
 ---
 
-## 3. 标准库包（`aero-registry`，1.1.0）
+## 3. 标准库包（`aero-registry`）
 
 ### aero-collections
 
@@ -246,18 +246,44 @@ fn csv_count_fields(record: str) -> i64
 fn csv_get_field(record: str, n: i64) -> str
 ```
 
-### aero-http（libcurl FFI）
+### aero-http（libcurl FFI，1.2.0）
 
 ```aero
 struct HttpResponse
 
 fn http_get(url: str) -> HttpResponse
 fn http_post(url: str, body: str) -> HttpResponse
-fn http_ok(resp: HttpResponse) -> bool
-fn http_body(resp: HttpResponse) -> str
+fn http_ok(resp: &HttpResponse) -> bool
+fn http_body(resp: &HttpResponse) -> str
+fn http_error(resp: &HttpResponse) -> str
 ```
 
 依赖系统 `libcurl`，链接时需 `[link] libs = ["curl"]`。
+
+响应体会被读进 `HttpResponse`，`http_body` 拿到的就是完整的 body（以前是空串，
+body 被 libcurl 直接打到 stdout 了）。注意：
+
+- `http_ok` 只表示请求本身跑完了，不代表状态码是 2xx；404 的 body 一样能取到。
+- 三个取值函数都收 `&HttpResponse`，同一个响应可以连续取，不会被移动。
+- body 按字节读进 `str`，内含 `\0` 会被截断；大响应是逐字节读的，别拿它下大文件。
+- 出错时 `http_error` 是 libcurl 的错误描述，成功时是空串。
+
+```aero
+let resp = http_get("https://api.example.com/v1/status");
+if (http_ok(&resp)) {
+    print("%s\n", http_body(&resp));
+} else {
+    print("request failed: %s\n", http_error(&resp));
+}
+```
+
+包自己的测试在 `core/aero-http/tests`，需要一个本地服务器：
+
+```bash
+cd core/aero-http/tests
+python3 server.py 18099 &
+AERO_HTTP_TEST_PORT=18099 aero run .
+```
 
 ### aero-io
 
@@ -268,15 +294,69 @@ fn file_extension(path: str) -> str
 fn basename(path: str) -> str
 ```
 
-### aero-json
+### aero-json（1.2.0）
+
+`parse_json` 现在是完整的递归下降解析器，不再是返回 null 的桩。1.2.x 的结构体
+不支持自引用字段，所以解析结果不是递归的树，而是一张扁平节点表：`JsonDoc`
+持有所有节点，节点之间用下标串起来。取一个对象成员就是
+`json_get(&doc, 节点下标, "key")`，返回的是子节点下标，找不到是 `-1`。
 
 ```aero
-struct JsonValue
+struct JsonNode
+struct JsonDoc
 
-fn parse_json(s: str) -> JsonValue
+fn parse_json(s: str) -> JsonDoc
+
+fn json_ok(d: &JsonDoc) -> bool
+fn json_root(d: &JsonDoc) -> i64
+fn json_kind(d: &JsonDoc, idx: i64) -> i64
+fn json_type_name(d: &JsonDoc, idx: i64) -> str
+fn json_is_null(d: &JsonDoc, idx: i64) -> bool
+fn json_as_bool(d: &JsonDoc, idx: i64) -> bool
+fn json_as_int(d: &JsonDoc, idx: i64) -> i64
+fn json_as_float(d: &JsonDoc, idx: i64) -> f64
+fn json_as_str(d: &JsonDoc, idx: i64) -> str
+fn json_raw(d: &JsonDoc, idx: i64) -> str
+
+fn json_len(d: &JsonDoc, idx: i64) -> i64
+fn json_child(d: &JsonDoc, idx: i64, i: i64) -> i64
+fn json_key(d: &JsonDoc, idx: i64, i: i64) -> str
+fn json_get(d: &JsonDoc, idx: i64, key: str) -> i64
+fn json_has(d: &JsonDoc, idx: i64, key: str) -> bool
+
 fn json_get_int(s: str, key: str) -> i64
 fn json_get_str(s: str, key: str) -> str
 fn json_number(n: i64) -> str
+```
+
+`json_kind` 返回 `JSON_NULL` / `JSON_BOOL` / `JSON_INT` / `JSON_FLOAT` /
+`JSON_STRING` / `JSON_ARRAY` / `JSON_OBJECT` / `JSON_INVALID` 这些常量；
+下标越界不会崩，统一返回 `JSON_INVALID`。类型不对时 `json_as_*` 返回值类型的零值。
+
+```aero
+let doc = parse_json("{\"id\": 42, \"tags\": [\"a\", \"b\"]}");
+if (json_ok(&doc)) {
+    let id = json_get(&doc, json_root(&doc), "id");
+    print("%lld\n", json_as_int(&doc, id));      // 42
+    let tags = json_get(&doc, json_root(&doc), "tags");
+    print("%lld\n", json_len(&doc, tags));       // 2
+    print("%s\n", json_as_str(&doc, json_child(&doc, tags, 1)));  // b
+}
+```
+
+支持的语法：`null` / `true` / `false` / 整数 / 浮点 / 字符串（含
+`\" \\ \/ \b \f \n \r \t \uXXXX`）/ 数组 / 对象，键顺序按原文保留。不支持：
+`\u` 代理对合并、注释、单引号、尾逗号。
+
+`json_get_int` / `json_get_str` 是旧接口，签名没变，但内部改成先解析再取，
+只认顶层成员（以前是全文扫 `"key": 数字`，内层同名 key 也会被扫出来）。
+解析失败或不是数字/字符串时分别返回 `0` / `""`。
+
+包自己的测试在 `core/aero-json/tests`：
+
+```bash
+cd core/aero-json/tests
+aero run .
 ```
 
 ### aero-logger

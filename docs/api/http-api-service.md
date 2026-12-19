@@ -1,7 +1,7 @@
 # 用 Aero 写 HTTP API：现状与示例
 
 > 对应版本：Aero 1.2.6
-> 依赖：`aero-http` 1.1.0、`aero-net` 1.1.0、`aero-json` 1.1.0
+> 依赖：`aero-http` 1.2.0、`aero-net` 1.1.0、`aero-json` 1.2.0
 > **重要前提**：当前生态**只提供 HTTP/TCP 客户端能力**，没有 `bind` / `listen` / `accept`，因此不能直接用标准库包写出 HTTP 服务端。本文给出三条可行路径。
 
 ---
@@ -29,8 +29,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-aero-http = "1.1.0"
-aero-json = "1.1.0"
+aero-http = "1.2.0"
+aero-json = "1.2.0"
 
 [link]
 libs = ["curl"]
@@ -39,15 +39,20 @@ libs = ["curl"]
 `src/main.aero`：
 
 ```aero
-fn main() {
-    let resp = http_get("https://api.example.com/v1/status");
+let resp = http_get("https://api.example.com/v1/status");
 
-    if (http_ok(resp)) {
-        let body = http_body(resp);
-        print("%s\n", body);
-    } else {
-        print("request failed\n");
+if (http_ok(&resp)) {
+    let body = http_body(&resp);
+    print("%s\n", body);
+
+    // 需要取值就顺手解析一下
+    let doc = parse_json(body);
+    if (json_ok(&doc)) {
+        let id = json_get(&doc, json_root(&doc), "id");
+        print("id=%lld\n", json_as_int(&doc, id));
     }
+} else {
+    print("request failed: %s\n", http_error(&resp));
 }
 ```
 
@@ -57,7 +62,13 @@ POST：
 let resp = http_post("https://api.example.com/v1/items", "{\"name\":\"widget\"}");
 ```
 
-> `http_ok` / `http_body` 是 `aero-http` 提供的访问器；`HttpResponse` 的内部字段未在包中公开，请只通过这两个函数取值。
+> `http_ok` / `http_body` / `http_error` 是 `aero-http` 提供的访问器，都收
+> `&HttpResponse`。按值传会让借用检查器把响应当成已经移走，连续取两次就编译不过。
+> `HttpResponse` 的内部字段请只通过这三个函数读。
+>
+> `http_ok` 只代表请求跑完了，不代表 HTTP 状态码是 2xx。4xx / 5xx 的响应体一样会
+> 放进 `http_body`，要判断状态码得自己看 body 或者后面处理（本包暂时没有暴露
+> 状态码）。
 
 ---
 
