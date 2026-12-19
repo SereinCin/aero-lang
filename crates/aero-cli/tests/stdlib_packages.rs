@@ -35,6 +35,9 @@ fn build_and_run(pkg: &str, exe_name: &str, envs: &[(&str, String)]) -> (bool, S
     }
     let exe = dir.join("target").join("aero").join(exe_name);
     let mut cmd = Command::new(&exe);
+    // 包的测试可能读相对路径的夹具（aero-io 就是），运行目录和 `aero run .`
+    // 保持一致，都在 core/<pkg>/tests。
+    cmd.current_dir(&dir);
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -105,6 +108,72 @@ fn aero_regex_package_tests_pass() {
     let (ok, text) = build_and_run("aero-regex", "aero-regex-tests.exe", &[]);
     assert!(ok, "aero-regex tests failed:\n{text}");
     assert!(text.contains("aero-regex tests passed"), "missing pass line:\n{text}");
+}
+
+#[test]
+fn aero_collections_package_tests_pass() {
+    let (ok, text) = build_and_run("aero-collections", "aero-collections-tests.exe", &[]);
+    assert!(ok, "aero-collections tests failed:\n{text}");
+    assert!(text.contains("aero-collections tests passed"), "missing pass line:\n{text}");
+}
+
+#[test]
+fn aero_crypto_package_tests_pass() {
+    let (ok, text) = build_and_run("aero-crypto", "aero-crypto-tests.exe", &[]);
+    assert!(ok, "aero-crypto tests failed:\n{text}");
+    assert!(text.contains("aero-crypto tests passed"), "missing pass line:\n{text}");
+}
+
+#[test]
+fn aero_io_package_tests_pass() {
+    let (ok, text) = build_and_run("aero-io", "aero-io-tests.exe", &[]);
+    assert!(ok, "aero-io tests failed:\n{text}");
+    assert!(text.contains("aero-io tests passed"), "missing pass line:\n{text}");
+}
+
+#[test]
+fn aero_logger_package_tests_pass() {
+    let (ok, text) = build_and_run("aero-logger", "aero-logger-tests.exe", &[]);
+    assert!(ok, "aero-logger tests failed:\n{text}");
+    // 这个包只写 stdout，格式化对不对只能看输出
+    for want in [
+        "[ERROR] boom",
+        "[WARN]  disk almost full",
+        "[INFO]  started",
+        "[DEBUG] x = 1",
+        "[ERROR] failed: %s and %d",
+        "[CUSTOM] hello",
+        "  host: 127.0.0.1",
+        "  startup",
+    ] {
+        assert!(text.contains(want), "missing log line [{want}]:\n{text}");
+    }
+    assert!(text.contains("aero-logger tests passed"), "missing pass line:\n{text}");
+}
+
+#[test]
+fn aero_time_package_tests_pass() {
+    let (ok, text) = build_and_run("aero-time", "aero-time-tests.exe", &[]);
+    assert!(ok, "aero-time tests failed:\n{text}");
+    assert!(text.contains("aero-time tests passed"), "missing pass line:\n{text}");
+}
+
+#[test]
+fn aero_test_package_tests_pass() {
+    let (ok, text) = build_and_run("aero-test", "aero-test-tests.exe", &[]);
+    assert!(ok, "aero-test tests failed:\n{text}");
+    // 断言函数不中止进程，PASS / FAIL 都得真的打出来
+    for want in [
+        "PASS: true is true",
+        "FAIL: false should fail",
+        "FAIL: i64 mismatch (got 1, expected 2)",
+        "FAIL: str mismatch (got 'aero', expected 'aera')",
+        "ALL TESTS PASSED",
+        "SOME TESTS FAILED",
+    ] {
+        assert!(text.contains(want), "missing assert line [{want}]:\n{text}");
+    }
+    assert!(text.contains("aero-test tests passed"), "missing pass line:\n{text}");
 }
 
 #[test]
