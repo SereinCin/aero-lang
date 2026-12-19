@@ -237,13 +237,54 @@ fn xor_obfuscate(data: str, key: str) -> str
 fn constant_time_eq(a: str, b: str) -> bool
 ```
 
-### aero-csv
+### aero-csv（1.2.0）
+
+`parse_csv` 现在真的按 RFC 4180 读：引号包起来的字段、字段里的 `""` 转义、
+字段里换行都能处理。以前是按逗号硬切，`"a,b"` 会被拆成两个字段。
+
+解析结果和 aero-json 一样是扁平的：`CsvDoc` 持有一张字段表，
+`row_start[r]` 是第 r 行第一个字段的下标，所以行和列的访问都要过它。
 
 ```aero
+struct CsvDoc
+
+fn parse_csv(s: str) -> CsvDoc
+
+fn csv_ok(d: &CsvDoc) -> bool
+fn csv_rows(d: &CsvDoc) -> i64
+fn csv_cols(d: &CsvDoc, row: i64) -> i64
+fn csv_cell(d: &CsvDoc, row: i64, col: i64) -> str
+fn csv_cell_count(d: &CsvDoc) -> i64
+fn csv_record(d: &CsvDoc, row: i64) -> str
+
 fn csv_count_lines(s: str) -> i64
 fn csv_get_record(s: str, n: i64) -> str
 fn csv_count_fields(record: str) -> i64
 fn csv_get_field(record: str, n: i64) -> str
+```
+
+`csv_cell` / `csv_cols` 越界返回 `""` / `0`，不崩。
+`csv_record` 取的是这一行的原文，引号和字段里的换行都原样保留。
+
+```aero
+let d = parse_csv(read_file("data.csv"));
+print("%lld 行 %lld 列\n", csv_rows(&d), csv_cols(&d, 0));
+print("%s\n", csv_cell(&d, 0, 1));
+```
+
+细节：
+
+- 分隔符固定是逗号，换行认 `\n` 和 `\r\n`；字段里的 `\r\n` 会归一成 `\n`。
+- 空行跳过，不占一行；引号没闭合时 `csv_ok` 是 `false`，前面完整的行照样能读。
+- 收尾引号后面如果还有字符，不报错，直接接到字段后面（比 RFC 宽松）。
+- `csv_count_lines` / `csv_get_record` / `csv_count_fields` / `csv_get_field` 签名没变，
+  内部都换成走解析器了，所以带引号的数据也能正确处理。
+
+包自己的测试在 `core/aero-csv/tests`：
+
+```bash
+cd core/aero-csv/tests
+aero run .
 ```
 
 ### aero-http（libcurl FFI，1.2.0）
