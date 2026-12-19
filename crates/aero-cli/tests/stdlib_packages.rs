@@ -87,6 +87,27 @@ fn aero_json_package_tests_pass() {
 }
 
 #[test]
+fn aero_csv_package_tests_pass() {
+    let (ok, text) = build_and_run("aero-csv", "aero-csv-tests.exe", &[]);
+    assert!(ok, "aero-csv tests failed:\n{text}");
+    assert!(text.contains("aero-csv tests passed"), "missing pass line:\n{text}");
+}
+
+#[test]
+fn aero_toml_package_tests_pass() {
+    let (ok, text) = build_and_run("aero-toml", "aero-toml-tests.exe", &[]);
+    assert!(ok, "aero-toml tests failed:\n{text}");
+    assert!(text.contains("aero-toml tests passed"), "missing pass line:\n{text}");
+}
+
+#[test]
+fn aero_regex_package_tests_pass() {
+    let (ok, text) = build_and_run("aero-regex", "aero-regex-tests.exe", &[]);
+    assert!(ok, "aero-regex tests failed:\n{text}");
+    assert!(text.contains("aero-regex tests passed"), "missing pass line:\n{text}");
+}
+
+#[test]
 fn aero_http_package_tests_pass() {
     let dir = repo_root().join("core").join("aero-http").join("tests");
     let Some((mut server, port)) = spawn_http_server(&dir) else {
