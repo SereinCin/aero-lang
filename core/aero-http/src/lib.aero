@@ -1,78 +1,136 @@
 // aero-http
-// libcurl wrapper. GET and POST, that's it for now.
+// libcurl 的薄封装，目前只有 GET 和 POST。
 //
-// curl_easy_setopt is variadic in C, which doesn't map cleanly
-// to Aero's extern "C". We declare it with a *i32 param and pass
-// strings/ints through that. It works because under the hood
-// everything is an i8* anyway.
+// curl_easy_setopt 在 C 里是变参的，Aero 的 extern "C" 不支持变参，所以这里
+// 按三个固定参数声明：选项号用 i32，第三个参数统一当指针传。字符串和指针
+// 在 x86-64 的调用约定里都走同一个 64 位寄存器，这样传下去 libcurl 收到的
+// 值是对的。
 //
-// The response body currently goes to stdout (libcurl's default
-// write callback). A version that captures the body into a buffer
-// is a follow-up.
+// 响应体的做法：先 tmpfile() 开一个临时文件，把它的 FILE* 交给
+// CURLOPT_WRITEDATA。没设 CURLOPT_WRITEFUNCTION 时 libcurl 的默认写回调就是
+// fwrite，于是 body 直接落进这个文件，perform 完再读回来。之前 body 是直接
+// 打到 stdout 上的，所以 http_body() 永远是空串。
 
 extern "C" fn curl_easy_init() -> *i32;
 extern "C" fn curl_easy_setopt(handle: *i32, option: i32, param: *i32) -> i32;
 extern "C" fn curl_easy_perform(handle: *i32) -> i32;
 extern "C" fn curl_easy_cleanup(handle: *i32);
+// 返回 const char*，Aero 的 extern 不能直接返回 str，拿到指针后用 format("%s") 复制一份
 extern "C" fn curl_easy_strerror(code: i32) -> *i32;
+extern "C" fn tmpfile() -> *i32;
+extern "C" fn fflush(stream: *i32) -> i32;
+extern "C" fn fseek(stream: *i32, offset: i64, whence: i32) -> i32;
+extern "C" fn fgetc(stream: *i32) -> i32;
+extern "C" fn fclose(stream: *i32) -> i32;
 
-// CURLOPT values. These are from curl/curl.h — if they ever change
-// upstream, this breaks. Pinned to the values curl 8.x uses.
+// CURLOPT 的值取自 curl/curl.h（curl 8.x）。上游要是改了这里会跟着坏，
+// 但 CURLOPTTYPE_OBJECTPOINT 这一段的编号十几年没动过。
+const CURLOPT_WRITEDATA: i32 = 10001;
 const CURLOPT_URL: i32 = 10002;
-const CURLOPT_FOLLOWLOCATION: i32 = 52;
+const CURLOPT_POSTFIELDS: i32 = 10015;
 const CURLOPT_TIMEOUT: i32 = 13;
 const CURLOPT_POST: i32 = 47;
-const CURLOPT_POSTFIELDS: i32 = 10015;
+const CURLOPT_FOLLOWLOCATION: i32 = 52;
+const CURLOPT_CONNECTTIMEOUT: i32 = 78;
+
+const SEEK_SET: i32 = 0;
 
 struct HttpResponse {
     data: str,
     ok: bool,
+    error: str,
 }
 
-// Issue a GET request. Returns a HttpResponse with ok=true on success.
-// Follows redirects, 30s timeout. Body goes to stdout for now.
-fn http_get(url: str) -> HttpResponse {
-    let handle = curl_easy_init();
-    if (handle == 0) {
-        return HttpResponse { data: "", ok: false };
+// 把临时文件里的字节读成 str。fgetc 逐个读，大响应会慢一点，先够用。
+// 注意 str 是 NUL 结尾的，body 里真有 \0 会被截断。
+fn http_read_body(fp: *i32) -> str {
+    if (fp == 0) {
+        return "";
     }
-    curl_easy_setopt(handle, CURLOPT_URL, url);
-    curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 1);
-    curl_easy_setopt(handle, CURLOPT_TIMEOUT, 30);
+    // 先把 stdio 的缓冲刷到文件里，再从头读
+    fflush(fp);
+    fseek(fp, 0, SEEK_SET);
+    let sb = String::new();
+    let c = fgetc(fp);
+    while (c >= 0) {
+        sb.push(c);
+        c = fgetc(fp);
+    }
+    return format("%s", sb.data());
+}
+
+// perform + 收尾。handle 和 fp 都由调用方创建，这里负责关掉。
+fn http_finish(handle: *i32, fp: *i32) -> HttpResponse {
     let rc = curl_easy_perform(handle);
     curl_easy_cleanup(handle);
-    if (rc == 0) {
-        return HttpResponse { data: "", ok: true };
+    if (rc != 0) {
+        // format("%s") 会把 C 字符串复制成新的 Aero str
+        let err = format("%s", curl_easy_strerror(rc));
+        if (fp != 0) {
+            fclose(fp);
+        }
+        return HttpResponse { data: "", ok: false, error: err };
     }
-    let err = curl_easy_strerror(rc);
-    print("http_get error: %s\n", err);
-    return HttpResponse { data: "", ok: false };
+    let body = http_read_body(fp);
+    if (fp != 0) {
+        fclose(fp);
+    }
+    return HttpResponse { data: body, ok: true, error: "" };
 }
 
-// POST with a string body. Sets CURLOPT_POST and CURLOPT_POSTFIELDS.
-fn http_post(url: str, body: str) -> HttpResponse {
+// 发 GET。跟随重定向，连接超时 10 秒，总超时 30 秒。
+// ok=true 只表示请求本身跑完了，不代表 HTTP 状态码是 2xx（4xx/5xx 的 body
+// 一样会拿到）。
+fn http_get(url: str) -> HttpResponse {
+    let fp = tmpfile();
+    if (fp == 0) {
+        return HttpResponse { data: "", ok: false, error: "cannot create temp file" };
+    }
     let handle = curl_easy_init();
     if (handle == 0) {
-        return HttpResponse { data: "", ok: false };
+        fclose(fp);
+        return HttpResponse { data: "", ok: false, error: "curl_easy_init failed" };
     }
     curl_easy_setopt(handle, CURLOPT_URL, url);
+    curl_easy_setopt(handle, CURLOPT_WRITEDATA, fp);
+    curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 1);
+    curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_easy_setopt(handle, CURLOPT_TIMEOUT, 30);
+    return http_finish(handle, fp);
+}
+
+// 发 POST，body 就是传进来的字符串。Content-Type 不在这里设，需要的话
+// 自己加 CURLOPT_HTTPHEADER（本包还没封装）。
+fn http_post(url: str, body: str) -> HttpResponse {
+    let fp = tmpfile();
+    if (fp == 0) {
+        return HttpResponse { data: "", ok: false, error: "cannot create temp file" };
+    }
+    let handle = curl_easy_init();
+    if (handle == 0) {
+        fclose(fp);
+        return HttpResponse { data: "", ok: false, error: "curl_easy_init failed" };
+    }
+    curl_easy_setopt(handle, CURLOPT_URL, url);
+    curl_easy_setopt(handle, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(handle, CURLOPT_POST, 1);
     curl_easy_setopt(handle, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT, 10);
     curl_easy_setopt(handle, CURLOPT_TIMEOUT, 30);
-    let rc = curl_easy_perform(handle);
-    curl_easy_cleanup(handle);
-    if (rc == 0) {
-        return HttpResponse { data: "", ok: true };
-    }
-    let err = curl_easy_strerror(rc);
-    print("http_post error: %s\n", err);
-    return HttpResponse { data: "", ok: false };
+    return http_finish(handle, fp);
 }
 
-fn http_ok(resp: HttpResponse) -> bool {
+// 下面三个取值的都收 &HttpResponse。按值传会让借用检查器把 resp 当成已经
+// 移走，连续调两次就编译不过了。
+fn http_ok(resp: &HttpResponse) -> bool {
     return resp.ok;
 }
 
-fn http_body(resp: HttpResponse) -> str {
+fn http_body(resp: &HttpResponse) -> str {
     return resp.data;
+}
+
+// 出错时的 libcurl 错误描述；成功时是空串。
+fn http_error(resp: &HttpResponse) -> str {
+    return resp.error;
 }
