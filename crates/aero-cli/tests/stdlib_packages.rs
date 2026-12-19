@@ -50,8 +50,8 @@ fn build_and_run(pkg: &str, exe_name: &str, envs: &[(&str, String)]) -> (bool, S
     (run.status.success(), text)
 }
 
-/// 启动 tests/server.py，返回进程和实际端口。找得到 python 才会启动。
-fn spawn_http_server(dir: &Path) -> Option<(Child, u16)> {
+/// 启动测试目录里的 server.py，返回进程和实际端口。找得到 python 才会启动。
+fn spawn_test_server(dir: &Path) -> Option<(Child, u16)> {
     for py in ["python3", "python"] {
         let child = Command::new(py)
             .current_dir(dir)
@@ -110,7 +110,7 @@ fn aero_regex_package_tests_pass() {
 #[test]
 fn aero_http_package_tests_pass() {
     let dir = repo_root().join("core").join("aero-http").join("tests");
-    let Some((mut server, port)) = spawn_http_server(&dir) else {
+    let Some((mut server, port)) = spawn_test_server(&dir) else {
         eprintln!(
             "skipping aero-http package tests: no python3/python on PATH; \
              start {:?} by hand and run the package manually",
@@ -127,4 +127,26 @@ fn aero_http_package_tests_pass() {
     let _ = server.wait();
     assert!(ok, "aero-http tests failed:\n{text}");
     assert!(text.contains("aero-http tests passed"), "missing pass line:\n{text}");
+}
+
+#[test]
+fn aero_net_package_tests_pass() {
+    let dir = repo_root().join("core").join("aero-net").join("tests");
+    let Some((mut server, port)) = spawn_test_server(&dir) else {
+        eprintln!(
+            "skipping aero-net package tests: no python3/python on PATH; \
+             start {:?} by hand and run the package manually",
+            dir.join("server.py")
+        );
+        return;
+    };
+    let (ok, text) = build_and_run(
+        "aero-net",
+        "aero-net-tests.exe",
+        &[("AERO_NET_TEST_PORT", port.to_string())],
+    );
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(ok, "aero-net tests failed:\n{text}");
+    assert!(text.contains("aero-net tests passed"), "missing pass line:\n{text}");
 }
