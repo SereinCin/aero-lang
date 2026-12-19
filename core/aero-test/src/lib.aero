@@ -4,8 +4,10 @@
 // jump back to the source to figure out what went wrong.
 
 // Boolean assertion — not great for complex expressions, but works.
+// 直接对 bool 用 == 比较会被类型检查挡下来（比较运算只认数值类型），
+// 取反用 ! 就行。
 fn assert_true(cond: bool, msg: str) {
-    if (cond == false) {
+    if (!cond) {
         print("FAIL: %s\n", msg);
     } else {
         print("PASS: %s\n", msg);
