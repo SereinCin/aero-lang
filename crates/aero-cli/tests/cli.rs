@@ -3325,6 +3325,73 @@ fn lsp_definition_returns_declaration_location() {
     assert!(raw.contains("\"character\":4"), "raw: {raw}");
 }
 
+// ---------- LSP 中文位置：字节列必须换成 UTF-16 列 ----------
+
+#[test]
+fn lsp_diagnostic_after_chinese_text_uses_character_columns() {
+    // 同一行前面有中文时，编译器给的列是字节列（`;` 在第 37 字节），
+    // 编辑器要的是 UTF-16 列（第 27 个码元），不能直接照抄。
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///cn.aero","languageId":"aero","version":1,"text":"print(\"你好世界\"); let y = 1 + ;"}}}"#;
+    let exit = r#"{"jsonrpc":"2.0","method":"exit","params":{}}"#;
+
+    let raw = run_lsp(&[init, open, exit]);
+
+    assert!(
+        raw.contains("\"start\":{\"line\":0,\"character\":27}"),
+        "diagnostic should point at the 28th character: {raw}"
+    );
+    assert!(
+        raw.contains("expected an expression"),
+        "missing diagnostic message: {raw}"
+    );
+}
+
+#[test]
+fn lsp_hover_after_chinese_text_hits_the_right_symbol() {
+    // 光标位置按 UTF-16 列换算成字节偏移，前面的中文不能把偏移带歪。
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///cn.aero","languageId":"aero","version":1,"text":"let pi = 3;\nprint(\"中文\"); print(pi);"}}}"#;
+    // `print("中文"); print(pi);` 里 pi 从第 19 个码元开始。
+    let hover = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///cn.aero"},"position":{"line":1,"character":19}}}"#;
+    let exit = r#"{"jsonrpc":"2.0","method":"exit","params":{}}"#;
+
+    let raw = run_lsp(&[init, open, hover, exit]);
+
+    assert!(raw.contains("let pi"), "hover should resolve pi: {raw}");
+}
+
+#[test]
+fn lsp_definition_on_chinese_line_returns_character_column() {
+    // 声明出现在含中文的行上，返回的 character 必须是字符列而不是字节列。
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///cn.aero","languageId":"aero","version":1,"text":"print(\"中文\"); let pi = 3;\nprint(pi);"}}}"#;
+    let def = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///cn.aero"},"position":{"line":1,"character":6}}}"#;
+    let exit = r#"{"jsonrpc":"2.0","method":"exit","params":{}}"#;
+
+    let raw = run_lsp(&[init, open, def, exit]);
+
+    // `pi` 在 `print("中文"); let ` 之后，0 基第 17 个码元；按字节会算成 27。
+    assert!(
+        raw.contains("\"start\":{\"line\":0,\"character\":17}"),
+        "definition should use character columns: {raw}"
+    );
+}
+
+#[test]
+fn lsp_completion_after_chinese_text_does_not_panic() {
+    // 以前这里会把 UTF-16 列当字节切片，切在汉字中间直接 panic，服务端就退了。
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///cn.aero","languageId":"aero","version":1,"text":"print(\"中文\"); pri"}}}"#;
+    let complete = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///cn.aero"},"position":{"line":0,"character":16}}}"#;
+    let exit = r#"{"jsonrpc":"2.0","method":"exit","params":{}}"#;
+
+    let raw = run_lsp(&[init, open, complete, exit]);
+
+    assert!(raw.contains("\"id\":2"), "completion response missing: {raw}");
+    assert!(raw.contains("print"), "prefix `pri` should complete print: {raw}");
+}
+
 // ---------- 12.6 const fn compile-time evaluation ----------
 
 #[test]

@@ -1186,7 +1186,9 @@ fn lex_pass(ctx: &mut Ctx, tokens: &[Token]) {
             emit(ctx, "line_too_long", ln, 1, format!("line is {width} columns long"), Some("reflow to within 100 columns".into()));
         }
         if line.chars().last().map_or(false, |c| c == ' ' || c == '\t' || c == '\r') {
-            emit(ctx, "trailing_whitespace", ln, (line.trim_end().chars().count() as u32) + 1, "trailing whitespace".into(), Some("remove trailing spaces".into()));
+            // 列一律按字节报，跟词法器、AeroError 保持一致；渲染成 caret 时
+            // 再换字符列。这里用 chars() 数会让含中文的行偏到前面去。
+            emit(ctx, "trailing_whitespace", ln, (line.trim_end().len() as u32) + 1, "trailing whitespace".into(), Some("remove trailing spaces".into()));
         }
         let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
         if indent.contains('\t') && indent.contains(' ') {
@@ -1305,6 +1307,15 @@ mod tests {
         let src = format!("fn main() {{   \n    let x = 1;\n}}\n");
         let d = lint(&src);
         assert!(d.iter().any(|x| x.code == "trailing_whitespace"));
+    }
+
+    #[test]
+    fn trailing_whitespace_column_counts_bytes() {
+        // 含中文的行，字符数比字节数少；列要按字节报，渲染时才换字符列，
+        // 否则 caret 会落在前面的汉字上。
+        let d = lint("print(\"中文\");   \n");
+        let tw = d.iter().find(|x| x.code == "trailing_whitespace").expect("missing lint");
+        assert_eq!(tw.col, 17);
     }
 
     #[test]
