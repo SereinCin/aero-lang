@@ -1,57 +1,162 @@
 // aero-regex
-// POSIX regex bindings. Wraps regcomp/regexec/regfree.
+// POSIX 正则的 FFI 封装：regcomp / regexec / regfree。
 //
-// regex_t is an opaque struct. We allocate 16 × i32 = 64 bytes
-// as the buffer. If the platform's regex_t is larger, this will
-// silently overrun — need to check on the target before shipping.
+// 用的是 POSIX 扩展正则（REG_EXTENDED），所以 . * + ? [ ] ^ $ | {m,n} 这些
+// 元字符本来就有。这里额外做了两件事：
+//   1. 把 \d \w \s 翻成对应的 POSIX 字符类，写习惯了的简写能直接用；
+//   2. 补上分组捕获，以前 nmatch=1 只能拿到整体匹配。
 //
-// The pmatch array for regexec only captures the first group
-// (nmatch=1). Full group capture is doable but adds complexity.
+// 正则实现是 libc 自带的，Linux / macOS 上不用额外链接库；Windows 的 CRT
+// 没有 regcomp，这个包在那边跑不了。包里以前写了 [link] libs = ["regex"]，
+// 但系统里并没有 libregex，任何依赖它的程序都会链接失败，已经去掉了。
+//
+// regex_t 是 64 字节（glibc 的 x86_64 / aarch64 都是），所以下面用 16 个 i32
+// 当缓冲。换平台前先用 sizeof(regex_t) 核一下。
+//
+// 用法：
+//   let re = regex_compile("(\\d+)-(\\d+)");
+//   let g = regex_find_groups(&re, "2024-12");
+//   print("%s\n", regex_group_text("2024-12", &g, 1));  // 2024
+//   regex_free(&re);
 
 extern "C" fn regcomp(preg: *i32, pattern: str, cflags: i32) -> i32;
-extern "C" fn regexec(preg: *i32, string: str, nmatch: i64, pmatch: *i32, eflags: i32) -> i32;
+extern "C" fn regexec(preg: *i32, string: str, nmatch: i64, pmatch: *i64, eflags: i32) -> i32;
 extern "C" fn regfree(preg: *i32);
 extern "C" fn regerror(errcode: i32, preg: *i32, buf: str, bufsz: i64) -> i64;
 
 const REG_EXTENDED: i32 = 1;
-const REG_ICASE: i32 = 4;
+const REG_ICASE: i32 = 2;
+const REG_NEWLINE: i32 = 4;
 const REG_NOSUB: i32 = 8;
+
+// 一次最多抓 10 组（含整体匹配）
+const REG_MAX_GROUPS: i64 = 10;
 
 struct RegexMatch {
     matched: bool,
-    start: i32,
-    end: i32,
+    start: i64,
+    end: i64,
 }
 
-// 16 i32s = 64 bytes. Should be enough for regex_t on most platforms.
-// If regcomp returns an error, valid stays false.
+// 分组结果。starts[i] / ends[i] 是第 i 组在文本里的起止下标，
+// 没参与匹配的组是 -1；count 是有效下标的边界（最大的已匹配下标 + 1）。
+struct RegexGroups {
+    matched: bool,
+    count: i64,
+    starts: Vec<i64>,
+    ends: Vec<i64>,
+}
+
 struct Regex {
     preg: [i32; 16],
     valid: bool,
 }
 
-// Compile an extended regex. REG_EXTENDED is always set.
-// On error, captures the error message via regerror and prints it.
+// regmatch_t 是两个 i32 挨着放的（rm_so、rm_eo），这里用一个 i64 槽位接住，
+// 低 32 位是 rm_so，高 32 位是 rm_eo。这样不用在 i32 和 i64 之间转换 ——
+// 1.2.x 没有 i32 -> i64 的隐式转换，也拿不到显式转换。
+fn regex_pm_start(slot: i64) -> i64 {
+    let v = slot & 4294967295;
+    if (v >= 2147483648) {
+        v = v - 4294967296;
+    }
+    return v;
+}
+
+fn regex_pm_end(slot: i64) -> i64 {
+    let v = (slot >> 32) & 4294967295;
+    if (v >= 2147483648) {
+        v = v - 4294967296;
+    }
+    return v;
+}
+
+// 把 \d \w \s 翻译成 POSIX 字符类。方括号里面不能再套方括号，
+// 所以类里面只补 [:digit:] 这一层。
+fn regex_translate(pattern: str) -> str {
+    let b = String::from(pattern);
+    let n = b.len();
+    let out = String::new();
+    let i = 0;
+    let in_class = false;
+    while (i < n) {
+        let c = b.at(i);
+        if ((c == 92) && (i + 1 < n)) {
+            let e = b.at(i + 1);
+            if (e == 100) {
+                // \d
+                if (in_class) {
+                    out.push_str("[:digit:]");
+                } else {
+                    out.push_str("[[:digit:]]");
+                }
+                i = i + 2;
+            } else if (e == 119) {
+                // \w：字母数字加下划线
+                if (in_class) {
+                    out.push_str("[:alnum:]_");
+                } else {
+                    out.push_str("[[:alnum:]_]");
+                }
+                i = i + 2;
+            } else if (e == 115) {
+                // \s
+                if (in_class) {
+                    out.push_str("[:space:]");
+                } else {
+                    out.push_str("[[:space:]]");
+                }
+                i = i + 2;
+            } else {
+                // 其他转义原样留给 regcomp
+                out.push(c);
+                out.push(e);
+                i = i + 2;
+            }
+        } else {
+            if (c == 91) {
+                in_class = true;
+            } else if ((c == 93) && in_class) {
+                in_class = false;
+            }
+            out.push(c);
+            i = i + 1;
+        }
+    }
+    return out.data();
+}
+
 fn regex_compile(pattern: str) -> Regex {
+    return regex_compile_flags(pattern, REG_EXTENDED);
+}
+
+// 忽略大小写的编译
+fn regex_compile_icase(pattern: str) -> Regex {
+    return regex_compile_flags(pattern, REG_EXTENDED | REG_ICASE);
+}
+
+// 自己给 cflags，REG_EXTENDED 由调用方负责带
+fn regex_compile_flags(pattern: str, cflags: i32) -> Regex {
     let r = Regex { preg: [0; 16], valid: false };
-    let rc = regcomp(r.preg, pattern, REG_EXTENDED);
+    let src = regex_translate(pattern);
+    let rc = regcomp(r.preg, src, cflags);
     if (rc == 0) {
         r.valid = true;
     } else {
-        let errbuf = "";
+        // 攒一个 128 字节的缓冲区交给 regerror 写错误信息
+        let errbuf = String::new();
         let i = 0;
         while (i < 128) {
-            errbuf = errbuf + format("%c", 0);
+            errbuf.push(0);
             i = i + 1;
         }
-        regerror(rc, r.preg, errbuf, 128);
-        print("regex compile error: %s\n", errbuf);
+        regerror(rc, r.preg, errbuf.data(), 128);
+        print("regex compile error: %s (%s)\n", errbuf.data(), pattern);
     }
     return r;
 }
 
-// Simple match check. Returns true if there's any match.
-// Uses REG_NOSUB internally, so no capture info.
+// 有没有匹配
 fn regex_is_match(re: &Regex, text: str) -> bool {
     if (re.valid) {
         let rc = regexec(re.preg, text, 0, 0, 0);
@@ -60,45 +165,109 @@ fn regex_is_match(re: &Regex, text: str) -> bool {
     return false;
 }
 
-// Find the first match. Returns start/end positions.
-// Only captures the overall match (group 0), not subgroups.
+// 第一次匹配的整体位置
 fn regex_find(re: &Regex, text: str) -> RegexMatch {
     if (re.valid) {
-        let pmatch: [i32; 2] = [0; 2];
+        let pmatch: [i64; 1] = [0; 1];
         let rc = regexec(re.preg, text, 1, pmatch, 0);
         if (rc == 0) {
-            return RegexMatch { matched: true, start: pmatch[0], end: pmatch[1] };
+            return RegexMatch {
+                matched: true,
+                start: regex_pm_start(pmatch[0]),
+                end: regex_pm_end(pmatch[0]),
+            };
         }
     }
     return RegexMatch { matched: false, start: 0, end: 0 };
 }
 
-// Free the compiled regex. Safe to call even if valid is false.
+// 带分组的查找。没匹配上时 matched=false，其他字段是空的。
+fn regex_find_groups(re: &Regex, text: str) -> RegexGroups {
+    let g = RegexGroups {
+        matched: false,
+        count: 0,
+        starts: Vec::new(),
+        ends: Vec::new(),
+    };
+    if (!re.valid) {
+        return g;
+    }
+    let pmatch: [i64; 10] = [0; 10];
+    let rc = regexec(re.preg, text, REG_MAX_GROUPS, pmatch, 0);
+    if (rc != 0) {
+        return g;
+    }
+    g.matched = true;
+    let top = -1;
+    let i = 0;
+    while (i < REG_MAX_GROUPS) {
+        let s = regex_pm_start(pmatch[i]);
+        g.starts.push(s);
+        g.ends.push(regex_pm_end(pmatch[i]));
+        if (s >= 0) {
+            top = i;
+        }
+        i = i + 1;
+    }
+    g.count = top + 1;
+    return g;
+}
+
+fn regex_groups_matched(g: &RegexGroups) -> bool {
+    return g.matched;
+}
+
+// 有效下标的边界，隐含包含整体匹配（第 0 组）
+fn regex_group_count(g: &RegexGroups) -> i64 {
+    return g.count;
+}
+
+fn regex_group_start(g: &RegexGroups, i: i64) -> i64 {
+    if ((i < 0) || (i >= g.count)) {
+        return -1;
+    }
+    return g.starts.get(i);
+}
+
+fn regex_group_end(g: &RegexGroups, i: i64) -> i64 {
+    if ((i < 0) || (i >= g.count)) {
+        return -1;
+    }
+    return g.ends.get(i);
+}
+
+// 第 i 组匹配到的文本，没参与匹配就是空串
+fn regex_group_text(text: str, g: &RegexGroups, i: i64) -> str {
+    if ((i < 0) || (i >= g.count)) {
+        return "";
+    }
+    let s = g.starts.get(i);
+    let e = g.ends.get(i);
+    if (s < 0) {
+        return "";
+    }
+    return substr(text, s, e);
+}
+
+// 释放编译好的正则。valid 为 false 时什么都不做。
 fn regex_free(re: &Regex) {
     if (re.valid) {
         regfree(re.preg);
     }
 }
 
-// Compile, match, free. Convenience for one-off checks.
+// 编译、匹配、释放，一次性检查
 fn regex_test(pattern: str, text: str) -> bool {
     let re = regex_compile(pattern);
-    let result = regex_is_match(re, text);
-    regex_free(re);
+    let result = regex_is_match(&re, text);
+    regex_free(&re);
     return result;
 }
 
-// Extract the matched substring using start/end from RegexMatch.
+// 从 RegexMatch 里切出匹配到的文本
 fn regex_group(text: str, m: RegexMatch) -> str {
     if (m.matched) {
-        let t = String::from(text);
-        let result = "";
-        let i = m.start;
-        while (i < m.end) {
-            result = result + format("%c", t.at(i));
-            i = i + 1;
-        }
-        return result;
+        return substr(text, m.start, m.end);
     }
     return "";
 }

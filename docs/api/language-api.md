@@ -429,18 +429,61 @@ fn tcp_close(sock: &TcpSocket) -> void
 
 **只有客户端能力**：本包未提供 `bind` / `listen` / `accept`，无法直接做 TCP 服务端。
 
-### aero-regex（POSIX regex FFI）
+### aero-regex（POSIX regex FFI，1.2.0）
+
+底层是 libc 的 `regcomp` / `regexec` / `regfree`，用 POSIX 扩展正则，
+所以 `. * + ? [ ] ^ $ | {m,n}` 都能用。`\d` / `\w` / `\s` 会在编译前翻成
+`[[:digit:]]` / `[[:alnum:]_]` / `[[:space:]]`，写在 `[...]` 里也能翻。
 
 ```aero
 struct Regex
 struct RegexMatch
+struct RegexGroups
 
 fn regex_compile(pattern: str) -> Regex
+fn regex_compile_icase(pattern: str) -> Regex
+fn regex_compile_flags(pattern: str, cflags: i32) -> Regex
+
 fn regex_is_match(re: &Regex, text: str) -> bool
 fn regex_find(re: &Regex, text: str) -> RegexMatch
+fn regex_find_groups(re: &Regex, text: str) -> RegexGroups
 fn regex_free(re: &Regex) -> void
 fn regex_test(pattern: str, text: str) -> bool
 fn regex_group(text: str, m: RegexMatch) -> str
+
+fn regex_groups_matched(g: &RegexGroups) -> bool
+fn regex_group_count(g: &RegexGroups) -> i64
+fn regex_group_start(g: &RegexGroups, i: i64) -> i64
+fn regex_group_end(g: &RegexGroups, i: i64) -> i64
+fn regex_group_text(text: str, g: &RegexGroups, i: i64) -> str
+```
+
+分组方面以前 `nmatch=1`，只能拿到整体匹配；现在最多抓 10 组，第 0 组是整体。
+没参与匹配的组，`regex_group_start` 返回 `-1`，`regex_group_text` 返回空串。
+`regex_group_count` 是有效下标的边界（最大的已匹配下标 + 1），按它循环就行。
+
+```aero
+let re = regex_compile("(\\d+)-(\\d+)");
+let g = regex_find_groups(&re, "on 2024-12 ok");
+print("%lld 组\n", regex_group_count(&g));            // 3
+print("%s\n", regex_group_text("on 2024-12 ok", &g, 1)); // 2024
+regex_free(&re);
+```
+
+几个要注意的点：
+
+- 编译失败会打印一行 `regex compile error: ...`，之后 `Regex.valid` 是 `false`，
+  所有匹配函数都返回 false / 空，`regex_free` 是空操作。
+- 用的是 POSIX ERE：不支持 `(?:...)`、懒惰量词 `*?`、反向引用 `\1`、前后瞻。
+- `regex_t` 按 64 字节处理（glibc 的 x86_64 / aarch64 都是这个大小）。
+- 依赖 libc 自带的 regex，Linux / macOS 直接能用，不需要 `[link] libs`。
+  Windows 的 CRT 没有 `regcomp`，这个包在 Windows 上跑不起来。
+
+包自己的测试在 `core/aero-regex/tests`：
+
+```bash
+cd core/aero-regex/tests
+aero run .
 ```
 
 ### aero-test
