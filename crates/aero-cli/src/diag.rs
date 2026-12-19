@@ -90,13 +90,23 @@ pub fn render(d: &Diag, source: &str, filename: &str) -> String {
 
     // 位置 + 源码片段（仅在已知行号时渲染；避免 I/O 等无位置错误出现空注释行）
     if d.line > 0 {
+        let lines: Vec<&str> = source.split('\n').collect();
+        let text = lines
+            .get((d.line as usize).saturating_sub(1))
+            .copied()
+            .unwrap_or("");
+        // 词法器给的列是字节列：中文一个字占 3 个字节，直接拿来当列会偏，
+        // 所以先换成字符列，位置行和 caret 都用这个。
+        let caret_col = byte_col_to_char_col(text, d.col);
+        let chr_col = caret_col + 1;
+
         // 位置行
         out.push_str(&format!(
             "{} --> {}:{}:{}\n",
             paint("  ", CYAN, colored),
             filename,
             d.line,
-            d.col
+            chr_col
         ));
 
         let ln = d.line.to_string();
@@ -106,20 +116,11 @@ pub fn render(d: &Diag, source: &str, filename: &str) -> String {
         out.push_str(&format!("{} |\n", pad));
 
         // 源码行（gutter 行号用青色）
-        let lines: Vec<&str> = source.split('\n').collect();
-        if let Some(text) = lines.get((d.line as usize).saturating_sub(1)) {
+        if (d.line as usize) <= lines.len() {
             let line_num = paint(&ln, CYAN, colored);
             out.push_str(&format!("{} | {}\n", line_num, text));
         }
 
-        // caret 定位：居中于列位置（cap 到行宽，避免越界）
-        let caret_col = {
-            let text = lines
-                .get((d.line as usize).saturating_sub(1))
-                .copied()
-                .unwrap_or("");
-            (d.col as usize).saturating_sub(1).min(text.chars().count())
-        };
         out.push_str(&format!("{} | ", paint(&pad, CYAN, colored)));
         out.push_str(&" ".repeat(caret_col));
         out.push_str(&paint("^", BOLD_RED, colored));
@@ -144,6 +145,19 @@ pub fn render(d: &Diag, source: &str, filename: &str) -> String {
     }
 
     out
+}
+
+/// 把 1 基的字节列换成 0 基的字符列。
+///
+/// 词法器数的是字节：中文一个字 3 个字节，`print("你好");` 里的 `;` 会报成
+/// 第 13 字节列，而它其实是第 12 个字符。直接拿字节列画 caret 会偏到右边，
+/// 换行末还会被 cap 到行尾，所以这里先退回字符边界再数字符。
+fn byte_col_to_char_col(text: &str, col: u32) -> usize {
+    let mut cut = (col as usize).saturating_sub(1).min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text[..cut].chars().count()
 }
 
 /// 便捷入口：从主编译错误（AeroError）渲染。
@@ -218,6 +232,30 @@ mod tests {
         let out = render_error("", "x.aero", &e);
         assert!(out.contains("[IO]"), "missing phase: {out}");
         assert!(!out.contains("--> "), "should not render snippet for no-pos: {out}");
+    }
+
+    #[test]
+    fn caret_and_column_follow_characters_not_bytes() {
+        // 词法器报的是字节列（`;` 在第 30 字节），显示要按字符算（第 26 个字符），
+        // caret 也得落在 `;` 上，不能顶到行尾外面去。
+        let src = "print(\"你好\"); let y = 1 + ;\n";
+        let e = aero_ir::AeroError {
+            phase: "parsing",
+            line: 1,
+            col: 30,
+            msg: "expected an expression, found semicolon `;`".into(),
+        };
+        let out = render_error(src, "t.aero", &e);
+        assert!(out.contains("t.aero:1:26"), "column should be character based: {out}");
+
+        let caret_line = out.lines().find(|l| l.contains('^')).expect("missing caret");
+        let gutter = caret_line.find('|').expect("missing gutter");
+        // `|` 后面一个空格，再空出 25 个字符，caret 正好压在 `;` 上
+        assert_eq!(
+            caret_line.find('^'),
+            Some(gutter + 2 + 25),
+            "caret misaligned: {out}"
+        );
     }
 
     #[test]
