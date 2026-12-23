@@ -775,7 +775,7 @@ fn cmd_cpp(p: &Path, source: &str, flags: &BuildFlags<'_>) -> u8 {
             return 1;
         }
     };
-    let header = aero_ir::cpp::cpp_header(&exports, &stem);
+    let header = aero_ir::cpp::cpp_header_for_target(&exports, &stem, flags.triple);
     let hpp = p.with_extension("hpp");
     if let Err(e) = std::fs::write(&hpp, header) {
         eprintln!("cannot write header {}: {e}", hpp.display());
