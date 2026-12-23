@@ -1,0 +1,81 @@
+// aero-io 的测试程序。
+//
+// 跑法（在 core/aero-io/tests 目录里）：
+//   aero run .
+// 或者编译成 exe 再跑：
+//   aero build . && ./target/aero/aero-io-tests.exe
+//
+// 读文件用的路径是相对于当前目录的，所以要在 tests 目录里跑；
+// tests/data/sample.txt 是随仓库带的固定夹具。
+//
+// 断言失败会先打印一行 FAIL，然后 assert 中止，进程非 0 退出。
+
+fn expect_str(got: str, want: str, what: str) {
+    if (str_cmp(got, want) != 0) {
+        print("FAIL %s: want [%s], got [%s]\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_i64(got: i64, want: i64, what: str) {
+    if (got != want) {
+        print("FAIL %s: want %lld, got %lld\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_true(cond: bool, what: str) {
+    if (!cond) {
+        print("FAIL %s\n", what);
+        assert(false);
+    }
+}
+
+// 正常读入：换行原样保留，长度按字节算
+fn test_read_existing() {
+    let text = read_text_file("data/sample.txt");
+    expect_str(text, "line one\nline two\nlast line\n", "read whole file");
+    expect_i64(len(text), 28, "byte length");
+}
+
+// 错误路径：文件不存在时返回空串，不崩
+fn test_read_missing() {
+    let text = read_text_file("data/does-not-exist.txt");
+    expect_str(text, "", "missing file reads as empty");
+    // 目录也打不开，同样走空串
+    expect_str(read_text_file("data"), "", "directory reads as empty");
+}
+
+// path_exists 和 fopen 同一套判断
+fn test_path_exists() {
+    expect_true(path_exists("data/sample.txt"), "fixture exists");
+    expect_true(path_exists("Aero.toml"), "manifest exists");
+    expect_true(!path_exists("data/nope.txt"), "missing path is false");
+    expect_true(!path_exists(""), "empty path is false");
+}
+
+// 扩展名：只看最后一个点
+fn test_file_extension() {
+    expect_str(file_extension("foo/bar/baz.txt"), "txt", "simple extension");
+    expect_str(file_extension("archive.tar.gz"), "gz", "last dot wins");
+    expect_str(file_extension("foo/bar"), "", "no dot");
+    expect_str(file_extension(""), "", "empty path");
+    expect_str(file_extension(".hidden"), "hidden", "dotfile extension");
+}
+
+// basename：/ 和 \ 都认
+fn test_basename() {
+    expect_str(basename("foo/bar/baz.txt"), "baz.txt", "unix path");
+    expect_str(basename("foo\\bar\\baz.txt"), "baz.txt", "windows path");
+    expect_str(basename("baz.txt"), "baz.txt", "no separator");
+    expect_str(basename("/foo/bar/"), "", "trailing slash");
+    expect_str(basename("/"), "", "root only");
+    expect_str(basename(""), "", "empty path");
+}
+
+test_read_existing();
+test_read_missing();
+test_path_exists();
+test_file_extension();
+test_basename();
+print("aero-io tests passed\n");

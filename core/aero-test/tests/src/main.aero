@@ -1,0 +1,53 @@
+// aero-test 的测试程序。
+//
+// 跑法（在 core/aero-test/tests 目录里）：
+//   aero run .
+// 或者编译成 exe 再跑：
+//   aero build . && ./target/aero/aero-test-tests.exe
+//
+// 这些断言函数只打印 PASS / FAIL，不会中止进程，所以这里的“期望失败”
+// 也是正常输出。stdlib_packages.rs 会逐行核对，确认该 PASS 的 PASS、
+// 该 FAIL 的 FAIL。
+
+// assert_true 的两种情况。bool 不能再写 `cond == false`，
+// 编译器只允许数值比较，这里走的是取反。
+fn test_assert_true() {
+    test_group("assert_true");
+    assert_true(true, "true is true");
+    assert_true(!false, "not false is true");
+    assert_true(false, "false should fail");
+}
+
+// 整数相等和不相等，i64 / i32 各来一遍
+fn test_assert_eq_int() {
+    test_group("assert_eq int");
+    assert_eq_i64(42, 42, "i64 equal");
+    assert_eq_i64(-7, -7, "i64 negative equal");
+    assert_eq_i64(1, 2, "i64 mismatch");
+    assert_eq_i32(7, 7, "i32 equal");
+    assert_eq_i32(7, 8, "i32 mismatch");
+}
+
+// 字符串比较看内容，不看是不是同一个字面量
+fn test_assert_eq_str() {
+    test_group("assert_eq str");
+    assert_eq_str("aero", "aero", "str equal");
+    let built = "ae" + "ro";
+    assert_eq_str(built, "aero", "str built at run time");
+    assert_eq_str("aero", "aera", "str mismatch");
+    assert_eq_str("", "", "two empty strings");
+}
+
+// 分组标题和汇总：failed 为 0 时打 ALL TESTS PASSED，否则打 SOME TESTS FAILED
+fn test_group_and_summary() {
+    test_group("summary zero");
+    test_summary(3, 0);
+    test_group("summary failures");
+    test_summary(2, 1);
+}
+
+test_assert_true();
+test_assert_eq_int();
+test_assert_eq_str();
+test_group_and_summary();
+print("aero-test tests passed\n");
