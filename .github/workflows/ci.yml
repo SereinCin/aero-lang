@@ -1,36 +1,76 @@
 name: ci
 
-# Full test suite on Linux. The release workflow only builds the compiler, so
-# this is the job that actually runs the unit and CLI integration tests,
-# including the shared / cpp / pyext / cov interoperability cases.
+# 三平台互操作矩阵：Linux / Windows / macOS 各跑一遍真正“拿去用”的用例
+#   - aot exe  : aero build 出可执行文件，再把它跑起来看输出
+#   - --shared : 生成的动态库被 C 程序调用
+#   - --cpp    : 生成的 C++ 头文件 + 动态库被 C++ 程序调用
+#   - --pyext  : CPython 里 import 出来调用
+# 这一层只证明产物能被别的语言用掉，不改编译器代码。
 #
-# LLVM 22 is set up the same way as .github/workflows/release.yml: the Ubuntu
-# image does not ship LLVM 22, so llvm.sh adds the apt.llvm.org repository.
-# The extra -dev packages are what llvm-sys links against (Polly, zstd, xml2,
-# z3, ffi, zlib); without them `cargo test` fails at the final link.
+# 缺工具链的腿允许跳过，但跳过必须留痕：
+#   1. 探测步骤会把缺了什么写进日志和 step summary，并打 warning；
+#   2. 测试自己会打印 “SKIP <case>: <原因>”（--nocapture 保证这行不被吞掉）；
+#   3. 最后的审计步骤逐条核对：跑过就记 ran，跳过就记 skipped + 原因，
+#      既没跑也没跳过直接判失败。所以不会有“什么都没跑但是绿的”。
+#
+# 工具链约定：
+#   - Linux：apt.llvm.org 的 LLVM 22 + gcc/g++ + 系统 python3
+#   - Windows：aero 本体用 LLVM 22 官方 MSVC 包编；链接和互操作用 MinGW
+#     UCRT64 的 gcc/g++（README/CONTRIBUTING 里写的就是这个）。Python 用
+#     python.org 的安装包：aero 会拿它的 DLL 生成 MinGW 能吃的导入库
+#     （ensure_mingw_python_import_lib），这就是“给 MinGW 用的 Python”，
+#     MSYS2 自带的那份 Python 目录布局不同，aero 认不出来。
+#   - macOS：brew 的 llvm@22 + Xcode CLT 的 clang/clang++ + 系统 python3
+#
+# LLVM 22 不在 Ubuntu 默认源里，所以 Linux 腿还是用 llvm.sh 加 apt.llvm.org。
+# llvm-sys 静态链接时还要 Polly/zstd/xml2/z3/ffi 这些 -dev 包，缺一个都会在
+# 最后链接阶段炸掉。
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  AERO_REQUIRE_INTEROP: "1"
 
 jobs:
-  linux-test:
-    name: linux-cargo-test
-    runs-on: ubuntu-latest
+  interop:
+    name: interop-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # full_suite 只在 Linux 上开：完整 workspace 测试原来就在这里跑，
+          # 挪进矩阵以后不再多开一个 Ubuntu job 重复编 LLVM。
+          - name: linux-x64
+            os: ubuntu-latest
+            full_suite: "1"
+          - name: windows-x64
+            os: windows-latest
+            full_suite: "0"
+          - name: macos-arm64
+            os: macos-15
+            full_suite: "0"
+    defaults:
+      run:
+        # 三条腿用同一段 bash：Windows runner 自带 Git Bash，gcc/g++/python
+        # 都从 PATH 上找，这样矩阵里跑的是同一份命令。
+        shell: bash
+
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install LLVM 22
+      - name: Install LLVM 22 (Linux)
+        if: runner.os == 'Linux'
         run: |
           wget https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
@@ -46,9 +86,36 @@ jobs:
           echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
           echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
 
-      - name: Install C, C++ and native test dependencies
+      - name: Install LLVM 22 (macOS)
+        if: runner.os == 'macOS'
         run: |
-          # libcurl provides the -lcurl link name used by core/aero-http tests.
+          brew install llvm@22
+          brew link llvm@22 --force
+          echo "$(brew --prefix llvm@22)/bin" >> "$GITHUB_PATH"
+
+      - name: Install LLVM 22 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # 官方 LLVM 22 Windows 包是 tar.xz，解压后把 LLVM_SYS_221_PREFIX
+          # 指过去，和 release.yml 的做法保持一致。
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/clang+llvm-22.1.8-x86_64-pc-windows-msvc.tar.xz"
+          $arc = "$env:TEMP\llvm-22.1.8.tar.xz"
+          Invoke-WebRequest -Uri $url -OutFile $arc
+          tar -xf $arc -C C:\
+          $root = Get-ChildItem C:\ -Directory | Where-Object { $_.Name -like 'clang+llvm-22.1.8*' } | Select-Object -First 1
+          echo "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          echo "LLVM_SYS_221_PREFIX=$($root.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # llvm-config --system-libs 会报 xml2s.lib，但官方包里没有这个导入库，
+          # 补一个只装了一个空 obj 的归档，否则 MSVC 链接直接 LNK1107。
+          New-Item -ItemType File -Force "$env:TEMP\stub.c" | Out-Null
+          & "$root\bin\clang.exe" -c "$env:TEMP\stub.c" -o "$env:TEMP\stub.obj"
+          & "$root\bin\llvm-lib.exe" /OUT:"$root\lib\xml2s.lib" "$env:TEMP\stub.obj" /machine:x64
+
+      - name: Install C/C++ and native test dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # libcurl 提供 core/aero-http 测试用的 -lcurl。
           sudo apt-get install -y \
             gcc \
             g++ \
@@ -56,12 +123,42 @@ jobs:
             libsqlite3-dev \
             libcurl4-openssl-dev
 
-      - name: Verify toolchain
+      - name: Install MinGW UCRT64 toolchain (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          location: C:\msys64
+          update: false
+          # gcc 带上了 binutils；objdump/dlltool 给 --pyext 生成 MinGW 导入库用。
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+          path-type: inherit
+
+      - name: Put MinGW UCRT64 on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          llvm-config --version
-          gcc --version | head -1
-          g++ --version | head -1
+          # 只加 ucrt64\bin，不加 C:\msys64\usr\bin：后者会往 PATH 里塞一套
+          # MSYS 的 dll，python.org 的 Python 容易加载错。
+          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Set up Python (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check the system toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          # macOS 什么都不用装：CLT 的 clang 就是 cc/c++，系统自带 python3。
+          # 版本不加 head：pipefail 下 head 提前退出会让 cc 吃 SIGPIPE。
+          xcode-select -p
           python3 --version
+          cc --version
+          c++ --version
 
       - name: Cache cargo and target
         uses: actions/cache@v4
@@ -69,8 +166,217 @@ jobs:
           path: |
             ~/.cargo
             target
-          key: linux-llvm22-${{ hashFiles('Cargo.lock') }}
-          restore-keys: linux-llvm22-
+          key: ${{ matrix.name }}-llvm22-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ matrix.name }}-llvm22-
 
-      - name: Run the full test suite
+      # 探测：把每个用例需要的工具点一遍名。缺了谁不算环境失败（可以跳过），
+      # 但要写清楚缺的是什么，并把 strict 记成 0（审计就不把跳过当异常）。
+      - name: Probe the interop toolchain
+        id: probe
+        run: |
+          # summary 先攒在一个变量里，最后只写一次文件（每次重定向 shellcheck
+          # 会唠叨）。
+          summary="## interop toolchain ($RUNNER_OS)"$'\n'
+          summary="$summary| tool | state | detail |"$'\n'
+          summary="$summary| --- | --- | --- |"$'\n'
+
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            c_cc=gcc; c_cxx=g++; py=python
+          else
+            c_cc=cc;  c_cxx=c++; py=python3
+          fi
+
+          missing=""
+          # 判断标准和测试里的 have() 一致：能跑起来并且退出 0 才算有。
+          # 版本号从整段输出里截第一行，不走管道，免得 pipefail 下把 SIGPIPE
+          # 当成“工具坏了”。
+          check() {
+            label=$1; cmd=$2
+            if out=$("$cmd" --version 2>&1); then
+              ver=${out%%$'\n'*}
+              ver=$(printf '%s' "$ver" | tr '|' '/')
+              echo "ok   $label: $cmd -> $ver"
+              summary="$summary| $label | ok | \`$cmd\`: $ver |"$'\n'
+            else
+              echo "MISS $label: $cmd 跑不起来（不在 PATH 上或者执行失败）"
+              summary="$summary| $label | **missing** | \`$cmd\` 跑不起来 |"$'\n'
+              missing="$missing $label($cmd)"
+            fi
+          }
+
+          check llvm-config llvm-config
+          check c-compiler "$c_cc"
+          check cpp-compiler "$c_cxx"
+          check python "$py"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # --pyext 在 Windows 上要靠这两个把 python DLL 转成 MinGW 导入库。
+            check objdump objdump
+            check dlltool dlltool
+          fi
+
+          # llvm-config 缺了是环境问题，不能靠跳过混过去。
+          if ! llvm-config --version >/dev/null 2>&1; then
+            echo "::error::llvm-config 跑不起来，aero-ir 编不出来"
+            exit 1
+          fi
+          llvm-config --version
+
+          # pyext 的 import 库是按 sys.prefix 去找的，这里先把它打出来，
+          # 真出问题时能一眼看出用的是哪份 Python。
+          "$py" -c 'import sys; print("python:", sys.prefix, sys.version.split()[0])' || true
+
+          printf '%s' "$summary" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "$missing" ]; then
+            echo "strict=0" >> "$GITHUB_OUTPUT"
+            echo "::warning::缺工具链，相关用例会跳过并打印原因：$missing"
+          else
+            echo "strict=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the compiler
+        run: cargo build -p aero-cli
+
+      # AOT exe 用例：不靠测试框架，直接 aero build 一个文件再把它跑起来，
+      # 这样日志里能留下真实的程序输出。
+      - name: AOT executable smoke test
+        run: |
+          mkdir -p ci-logs
+          log=ci-logs/interop.log
+          # 这个文件后面几个步骤都会往里追加，先清空一次，免得读到上一次的旧行。
+          : > "$log"
+          if [ "$RUNNER_OS" = "Windows" ]; then bin=target/debug/aero.exe; else bin=target/debug/aero; fi
+          echo "aero binary: $bin"
+
+          # aero 的 AOT 链接默认就调 gcc，缺了它这条用例没法跑。
+          if ! gcc --version >/dev/null 2>&1; then
+            echo "SKIP aot_exe: gcc 跑不起来，AOT 链接没法做" | tee -a "$log"
+            exit 0
+          fi
+
+          rm -rf .ci-smoke && mkdir -p .ci-smoke
+          printf 'let n = 40 + 2;\nprint("aot exe ok %%lld\\n", n);\n' > .ci-smoke/hello.aero
+          "$bin" build .ci-smoke/hello.aero
+
+          out=$(.ci-smoke/hello.exe | tr -d '\r')
+          echo "exe output: $out"
+          if [ "$out" = "aot exe ok 42" ]; then
+            echo "test aot_exe ... ok" | tee -a "$log"
+          else
+            echo "CASE aot_exe FAIL: 输出不是预期的 42，实际是: $out" | tee -a "$log"
+            exit 1
+          fi
+
+      - name: Interop cases (shared / cpp / pyext)
+        env:
+          # 这一跑负责“广泛信号”：跳过的原因要看得见，所以这里放开跳过
+          # （原因靠 --nocapture 打出来，下面审计会把所有 SKIP 抄进 summary）。
+          # 真正的失败还是会让这一步红。要求的四块有没有真的跑，由审计用
+          # 严格模式逐条复核，所以这里不设 1 也不会放过静默跳过。
+          AERO_REQUIRE_INTEROP: "0"
+        run: |
+          mkdir -p ci-logs
+          # --nocapture 是必须的：跳过原因是 eprintln 打出来的，被 cargo 捕获
+          # 住就看不见了，那就成了“静默绿”。
+          cargo test -p aero-cli --test interop -- --nocapture 2>&1 | tee -a ci-logs/interop.log
+
+      - name: Full test suite (Linux)
+        if: matrix.full_suite == '1'
+        env:
+          AERO_REQUIRE_INTEROP: ${{ steps.probe.outputs.strict }}
         run: cargo test --workspace
+
+      # 审计：逐条核对每个要求的用例到底跑了没有。这一节是所有腿的最后一道
+      # 保险，避免“一个用例都没跑，job 却是绿的”。
+      #
+      # 不用 --nocapture 的日志去认结果：那边 libtest 的 “test x ... ” 和用例
+      # 自己的输出会混在一行，判不准。这里每条用例单独 --exact 跑一次，用退出
+      # 码和 “SKIP x: 原因” 来定性，最稳。
+      - name: Audit which cases really ran
+        if: always()
+        env:
+          AERO_REQUIRE_INTEROP: ${{ steps.probe.outputs.strict }}
+        run: |
+          log=ci-logs/interop.log
+          required="shared_library_builds_and_runs_from_c cpp_binding_builds_and_runs_from_cpp python_extension_imports_and_runs python_extension_round_trips_bytes"
+
+          rows=""
+          bad=0
+          skipped=0
+
+          # 先看 AOT exe：这一条是 smoke 步骤自己写的标记。
+          if grep -qE "^test aot_exe \.\.\. ok$" "$log" 2>/dev/null; then
+            rows="$rows| aot_exe | ran | |"$'\n'
+          elif reason=$(grep -m1 -E "^SKIP aot_exe: " "$log" 2>/dev/null); then
+            reason=${reason#SKIP aot_exe: }
+            rows="$rows| aot_exe | **skipped** | $reason |"$'\n'
+            skipped=$((skipped + 1))
+            echo "::warning::aot_exe 被跳过：$reason"
+          else
+            rows="$rows| aot_exe | **not run** | 日志里既没有 ok 也没有 SKIP |"$'\n'
+            bad=$((bad + 1))
+            echo "::error::aot_exe 既没跑也没跳过"
+          fi
+
+          for case in $required; do
+            code=0
+            out=$(cargo test -p aero-cli --test interop -- --exact "$case" --nocapture 2>&1) || code=$?
+            # 这里用 here-string 而不是管道：pipefail 下 grep -m1 提前退出会让
+            # 写端吃 SIGPIPE，把“匹配上了”误判成失败。
+            if [ "$code" != "0" ]; then
+              rows="$rows| $case | **failed** | cargo test 退出码 $code |"$'\n'
+              bad=$((bad + 1))
+              echo "::error::${case} 跑失败了，退出码 $code"
+            elif reason=$(grep -m1 -oE "SKIP ${case}: .*" <<< "$out"); then
+              reason=${reason#"SKIP ${case}: "}
+              rows="$rows| $case | **skipped** | $reason |"$'\n'
+              skipped=$((skipped + 1))
+              echo "::warning::${case} 被跳过：$reason"
+            elif grep -q "1 passed" <<< "$out"; then
+              rows="$rows| $case | ran | |"$'\n'
+            else
+              rows="$rows| $case | **not run** | 过滤器没匹配到用例 |"$'\n'
+              bad=$((bad + 1))
+              echo "::error::${case} 没有被执行（过滤器没匹配上）"
+            fi
+          done
+
+          {
+            echo "### interop-${{ matrix.name }} ($RUNNER_OS)"
+            echo
+            echo "| case | state | note |"
+            echo "| --- | --- | --- |"
+            printf '%s' "$rows"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # 日志里出现的每一条 SKIP 都抄进 summary 并打 warning：包括不属于
+          # 上面四块的那些（cov / sqlite 之类），避免它们悄悄不见。
+          skips=$(grep -oE "SKIP [a-z0-9_]+: .*" "$log" 2>/dev/null | sort -u || true)
+          if [ -n "$skips" ]; then
+            {
+              echo
+              echo "日志里出现的全部跳过："
+              printf '%s\n' "$skips" | sed 's/^/- /'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            while IFS= read -r line; do
+              [ -n "$line" ] && echo "::warning::$line"
+            done <<< "$skips"
+          fi
+
+          if [ "$bad" -ne 0 ]; then
+            echo "有 $bad 个用例没跑成，不能算绿"
+            exit 1
+          fi
+          if [ "$skipped" -ne 0 ] && [ "${{ steps.probe.outputs.strict }}" = "1" ]; then
+            echo "工具链齐全却有 $skipped 个用例被跳过，这不该发生"
+            exit 1
+          fi
+          echo "required cases: all present ($skipped skipped)"
+
+      - name: Upload interop log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-log-${{ matrix.name }}
+          path: ci-logs/interop.log
+          if-no-files-found: warn
