@@ -1,96 +1,120 @@
 // aero-net
-// Minimal TCP sockets via Winsock2. Windows only.
+// TCP 客户端。以前只有 Winsock 一份，Linux 上根本编不过：ws2_32 找不到，
+// WSAStartup / closesocket / WSAGetLastError 这几个符号也只有 Windows 有。
 //
-// sockaddr_in packing is done manually — no struct layout control
-// in Aero yet. The port is stored in network byte order (big-endian)
-// by shifting bytes. Took a few tries to get the byte order right
-// because Winsock doesn't tell you, it just fails with WSAEINVAL.
+// 现在这里走 POSIX socket，Linux / macOS 直接能用，公开的接口跟原来那份
+// Winsock 实现一模一样，行为也对齐：
+//   net_init / net_cleanup  初始化与收尾
+//   tcp_create             拿到一个 socket
+//   tcp_connect            成功返回 0，失败返回错误码
+//   tcp_send               返回真正写出去的字节数，出错返回 -1
+//   tcp_recv               返回收到的内容，对端关连接或出错返回空串
+//   tcp_close              关掉
+//
+// Windows 那份 Winsock 实现原样留在 src/winsock.aero。包管理器只认
+// src/lib.aero，所以在 Windows 上用的时候把 winsock.aero 覆盖过来，再把
+// Aero.toml 里的 [link] libs 补回 ws2_32 就行。
+//
+// sockaddr_in 还是手工拼，没有结构体布局控制。16 字节按 4 个 i32 拼：
+// 第 0 个 i32 = AF_INET | 端口（大端）<< 16，第 1 个 i32 = inet_addr 给的
+// 网络序地址，后两个补零。POSIX 的 sockaddr_in 跟 Winsock 布局一样，
+// 所以这段直接从原来那份搬过来。
 
-extern "C" fn WSAStartup(wVersionRequested: i32, lpWSAData: *i32) -> i32;
-extern "C" fn WSACleanup() -> i32;
-extern "C" fn socket(af: i32, typ: i32, protocol: i32) -> *i32;
-extern "C" fn connect(s: *i32, addr: *i32, addrlen: i32) -> i32;
-extern "C" fn send(s: *i32, buf: str, len: i64, flags: i32) -> i32;
-extern "C" fn recv(s: *i32, buf: str, len: i64, flags: i32) -> i32;
-extern "C" fn closesocket(s: *i32) -> i32;
+// fd 统一用 i64 装：POSIX 那边是 int，Winsock 那边是 64 位 SOCKET。
+// 用 i64 声明两边都能调通，POSIX 的函数读低 32 位，拿到的就是 fd。
+extern "C" fn socket(af: i32, typ: i32, protocol: i32) -> i64;
+extern "C" fn connect(fd: i64, addr: *i32, addrlen: i32) -> i32;
+extern "C" fn send(fd: i64, buf: str, len: i64, flags: i32) -> i32;
+extern "C" fn recv(fd: i64, buf: str, len: i64, flags: i32) -> i32;
+extern "C" fn posix_close(fd: i64) -> i32 = "close";
 extern "C" fn inet_addr(cp: str) -> i32;
-extern "C" fn WSAGetLastError() -> i32;
+// errno 在 glibc / musl 上都是这个函数给的，Linux 下直接读。
+extern "C" fn errno_location() -> *i32 = "__errno_location";
 
 const AF_INET: i32 = 2;
 const SOCK_STREAM: i32 = 1;
 const IPPROTO_TCP: i32 = 6;
-const SOCKET_ERROR: i32 = -1;
+// Linux 的 MSG_NOSIGNAL。往已经断掉的连接上写，默认会收到 SIGPIPE，
+// 进程直接没了；带上这个标志就只返回 -1 + EPIPE，调用方能自己处理。
+const MSG_NOSIGNAL: i32 = 16384;
 
 struct TcpSocket {
-    fd: *i32,
+    fd: i64,
     connected: bool,
 }
 
-// Must call once before any socket operations.
-// wVersionRequested = 0x0202 means Winsock 2.2.
+// POSIX 不用像 Winsock 那样初始化，留着是为了接口一致。
 fn net_init() -> i32 {
-    let wsa_data: [i32; 8] = [0; 8];
-    // 0x0202 = 514 = Winsock 2.2
-    let rc = WSAStartup(514, wsa_data);
-    return rc;
+    return 0;
 }
 
 fn net_cleanup() {
-    WSACleanup();
+    // POSIX 没有全局状态要收，空着。
 }
 
 fn tcp_create() -> TcpSocket {
     let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        return TcpSocket { fd: -1, connected: false };
+    }
     return TcpSocket { fd: fd, connected: true };
 }
 
-// Connect to ip:port. ip is a dotted-decimal string ("1.2.3.4").
-// port is in host byte order — we convert to big-endian manually.
-//
-// sockaddr_in layout: [sin_family(2) | sin_port(2) | sin_addr(4) | sin_zero(8)]
-// Packed into 4 × i32 = 16 bytes.
+// 读当前 errno。取指针再读，别直接当返回值用。
+fn net_last_error() -> i32 {
+    let p = errno_location();
+    if (p == 0) {
+        return -1;
+    }
+    return volatile_load_i32(p);
+}
+
+// 最近一次失败的错误码，语义跟 Winsock 那份的 WSAGetLastError 对应。
+fn tcp_last_error() -> i32 {
+    return net_last_error();
+}
+
+// 连 ip:port，ip 是点分十进制（"127.0.0.1"），port 是主机字节序。
 fn tcp_connect(sock: &TcpSocket, ip: str, port: i32) -> i32 {
     let addr: [i32; 4] = [0; 4];
-    // port to network byte order: swap the two bytes
+    // 端口转网络字节序：高低字节对调
     let port_be = ((port >> 8) & 255) | ((port & 255) << 8);
     addr[0] = AF_INET | (port_be << 16);
-    let ip_int = inet_addr(ip);
-    addr[1] = ip_int;
+    addr[1] = inet_addr(ip);
     let rc = connect(sock.fd, addr, 16);
-    if (rc == SOCKET_ERROR) {
-        return WSAGetLastError();
+    if (rc != 0) {
+        return net_last_error();
     }
     return 0;
 }
 
 fn tcp_send(sock: &TcpSocket, data: str) -> i32 {
-    return send(sock.fd, data, len(data), 0);
+    return send(sock.fd, data, len(data), MSG_NOSIGNAL);
 }
 
-// Receive up to bufsize bytes. Returns the actual data received.
-// Empty string means connection closed or error.
+// 最多收 bufsize 字节。对端关了或者出错都返回空串，跟原来那份一致，
+// 想区分就紧接着看 tcp_last_error()。
+//
+// 缓冲是先铺 bufsize + 1 个 0 的 String，recv 直接往里写，多出来的那个 0
+// 正好当结尾 NUL，最后用 format("%s") 复制成 Aero 的 str。所以收到的内容
+// 里要是有 \0 会被截断，str 本来就是 NUL 结尾的。
 fn tcp_recv(sock: &TcpSocket, bufsize: i64) -> str {
-    let buf = "";
-    let i = 0;
-    while (i < bufsize) {
-        buf = buf + format("%c", 0);
+    if (bufsize <= 0) {
+        return "";
+    }
+    let sb = String::new();
+    let i: i64 = 0;
+    while (i <= bufsize) {
+        sb.push(0);
         i = i + 1;
     }
-    let b = String::from(buf);
-    let n = recv(sock.fd, buf, bufsize, 0);
+    let n = recv(sock.fd, sb.data(), bufsize, 0);
     if (n <= 0) {
         return "";
     }
-    // trim the buffer to the actual received length
-    let result = "";
-    let j: i32 = 0;
-    while (j < n) {
-        result = result + format("%c", b.at(j));
-        j = j + 1;
-    }
-    return result;
+    return format("%s", sb.data());
 }
 
 fn tcp_close(sock: &TcpSocket) {
-    closesocket(sock.fd);
+    posix_close(sock.fd);
 }
