@@ -1,0 +1,100 @@
+// aero-net 的 Windows 版，走 Winsock2，跟 src/lib.aero（POSIX 那份）接口和行为
+// 一一对应，哪边改了记得同步另一边。
+//
+// 这个文件不会被包管理器编译：它只认 src/lib.aero。在 Windows 上用时把这份
+// 覆盖过去，再把 Aero.toml 里的 ws2_32 加回来：
+//
+//   copy src\winsock.aero src\lib.aero
+//
+//   [link]
+//   libs = ["ws2_32"]
+//
+// sockaddr_in 还是手工拼，没有结构体布局控制。16 字节按 4 个 i32 拼：
+// 第 0 个 i32 = AF_INET | 端口（大端）<< 16，第 1 个 i32 = inet_addr 给的
+// 网络序地址，后两个补零。
+
+extern "C" fn WSAStartup(wVersionRequested: i32, lpWSAData: *i32) -> i32;
+extern "C" fn WSACleanup() -> i32;
+extern "C" fn socket(af: i32, typ: i32, protocol: i32) -> i64;
+extern "C" fn connect(fd: i64, addr: *i32, addrlen: i32) -> i32;
+extern "C" fn send(fd: i64, buf: str, len: i64, flags: i32) -> i32;
+extern "C" fn recv(fd: i64, buf: str, len: i64, flags: i32) -> i32;
+extern "C" fn closesocket(fd: i64) -> i32;
+extern "C" fn inet_addr(cp: str) -> i32;
+extern "C" fn WSAGetLastError() -> i32;
+
+const AF_INET: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+const IPPROTO_TCP: i32 = 6;
+
+struct TcpSocket {
+    fd: i64,
+    connected: bool,
+}
+
+// 用之前必须调一次。514 = 0x0202 = Winsock 2.2。
+fn net_init() -> i32 {
+    let wsa_data: [i32; 8] = [0; 8];
+    let rc = WSAStartup(514, wsa_data);
+    return rc;
+}
+
+fn net_cleanup() {
+    WSACleanup();
+}
+
+fn tcp_create() -> TcpSocket {
+    let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        return TcpSocket { fd: -1, connected: false };
+    }
+    return TcpSocket { fd: fd, connected: true };
+}
+
+// 跟 POSIX 那份的 tcp_last_error 对应
+fn tcp_last_error() -> i32 {
+    return WSAGetLastError();
+}
+
+fn tcp_connect(sock: &TcpSocket, ip: str, port: i32) -> i32 {
+    let addr: [i32; 4] = [0; 4];
+    // 端口转网络字节序：高低字节对调
+    let port_be = ((port >> 8) & 255) | ((port & 255) << 8);
+    addr[0] = AF_INET | (port_be << 16);
+    addr[1] = inet_addr(ip);
+    let rc = connect(sock.fd, addr, 16);
+    if (rc != 0) {
+        return WSAGetLastError();
+    }
+    return 0;
+}
+
+fn tcp_send(sock: &TcpSocket, data: str) -> i32 {
+    return send(sock.fd, data, len(data), 0);
+}
+
+// 最多收 bufsize 字节。对端关了或者出错都返回空串，想区分就看 tcp_last_error()。
+//
+// 缓冲是先铺 bufsize + 1 个 0 的 String，recv 直接往里写，多出来的那个 0 当
+// 结尾 NUL，最后用 format("%s") 复制成 str。以前那份是先 String::from(buf)
+// 拷一份再读，结果永远是全 0，这里一并改掉。
+fn tcp_recv(sock: &TcpSocket, bufsize: i64) -> str {
+    if (bufsize <= 0) {
+        return "";
+    }
+    let sb = String::new();
+    let i: i64 = 0;
+    while (i <= bufsize) {
+        sb.push(0);
+        i = i + 1;
+    }
+    let n = recv(sock.fd, sb.data(), bufsize, 0);
+    if (n <= 0) {
+        return "";
+    }
+    return format("%s", sb.data());
+}
+
+fn tcp_close(sock: &TcpSocket) {
+    closesocket(sock.fd);
+}

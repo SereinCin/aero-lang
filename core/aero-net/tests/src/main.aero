@@ -1,0 +1,152 @@
+// aero-net 的测试程序。需要一个本地回环服务器，端口从环境变量拿。
+//
+// 跑法（在 core/aero-net/tests 目录里）：
+//   python3 server.py 18098 &
+//   AERO_NET_TEST_PORT=18098 aero run .
+// 或者编译成 exe 再跑：
+//   python3 server.py 18098 &
+//   AERO_NET_TEST_PORT=18098 aero build . && ./target/aero/aero-net-tests.exe
+//
+// server.py 用 0 当端口时会打印 PORT=<实际端口>，照着填进 AERO_NET_TEST_PORT。
+//
+// 注意 Aero 现在没有 i64 -> i32 的转换，tcp_connect 的端口是 i32，所以这里借
+// libc 的 atoi 直接从环境变量拿一个 i32 回来。
+
+extern "C" fn atoi(s: str) -> i32;
+
+fn expect_i32(got: i32, want: i32, what: str) {
+    if (got != want) {
+        print("FAIL %s: want %d, got %d\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_i64(got: i64, want: i64, what: str) {
+    if (got != want) {
+        print("FAIL %s: want %lld, got %lld\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_str(got: str, want: str, what: str) {
+    if (str_cmp(got, want) != 0) {
+        print("FAIL %s: want [%s], got [%s]\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_true(cond: bool, what: str) {
+    if (!cond) {
+        print("FAIL %s\n", what);
+        assert(false);
+    }
+}
+
+fn test_port() -> i32 {
+    let p = atoi(get_env("AERO_NET_TEST_PORT"));
+    if (p <= 0) {
+        print("AERO_NET_TEST_PORT is not set; start tests/server.py first\n");
+        assert(false);
+    }
+    return p;
+}
+
+// 造一段 n 字节的可打印内容，用来确认大包收发不会串。
+fn make_payload(n: i64) -> str {
+    let sb = String::new();
+    let i: i64 = 0;
+    while (i < n) {
+        sb.push(97 + (i % 26));
+        i = i + 1;
+    }
+    return format("%s", sb.data());
+}
+
+// 一直收到 want 字节为止。tcp_recv 一次只给最多 bufsize 字节，
+// 大包得分几次拿，这里顺手把这个用法演示一遍。
+fn recv_exact(sock: &TcpSocket, want: i64) -> str {
+    let out = String::new();
+    let total: i64 = 0;
+    while (total < want) {
+        let chunk = tcp_recv(sock, want - total);
+        if (len(chunk) == 0) {
+            break;
+        }
+        out.push_str(chunk);
+        total = total + len(chunk);
+    }
+    return format("%s", out.data());
+}
+
+// 连上、收发、对端关连接
+fn test_connect_send_recv_close(port: i32) {
+    let sock = tcp_create();
+    expect_true(sock.connected, "tcp_create marks the socket connected");
+    expect_true(sock.fd > 0, "tcp_create got a valid fd");
+
+    expect_i32(tcp_connect(&sock, "127.0.0.1", port), 0, "tcp_connect to loopback");
+
+    // 服务器 accept 之后先发一句问候，确认 recv 能拿到对端主动发的数据
+    expect_str(tcp_recv(&sock, 256), "HELLO\n", "greeting from server");
+
+    // 发出去的内容原样回来
+    expect_i32(tcp_send(&sock, "ping\n"), 5, "tcp_send reports bytes written");
+    expect_str(tcp_recv(&sock, 256), "ping\n", "echo of ping");
+
+    // 大一点的包：一次 recv 收不全，得循环
+    let payload = make_payload(4000);
+    expect_i32(tcp_send(&sock, payload), 4000, "tcp_send big payload");
+    let echoed = recv_exact(&sock, 4000);
+    expect_i64(len(echoed), 4000, "big payload length");
+    expect_true(str_cmp(echoed, payload) == 0, "big payload content");
+
+    // 说 BYE，服务器回完就关连接，下一次 recv 拿到空串
+    expect_i32(tcp_send(&sock, "BYE\n"), 4, "tcp_send BYE");
+    expect_str(tcp_recv(&sock, 256), "BYE\n", "echo of BYE");
+    expect_str(tcp_recv(&sock, 256), "", "recv after peer closed returns empty");
+
+    tcp_close(&sock);
+}
+
+// 没人监听的端口：connect 要返回错误码，不是 0
+fn test_connect_refused() {
+    let sock = tcp_create();
+    expect_true(sock.connected, "tcp_create before a refused connect");
+    let err = tcp_connect(&sock, "127.0.0.1", 1);
+    expect_true(err != 0, "tcp_connect to a dead port returns nonzero");
+    expect_i32(tcp_last_error(), err, "tcp_last_error agrees with the return value");
+    print("connect to 127.0.0.1:1 failed with %d\n", err);
+    // 连接没建起来的时候再写，要拿到 -1 而不是被 SIGPIPE 干掉
+    expect_true(tcp_send(&sock, "x") < 0, "tcp_send after a refused connect returns -1");
+    tcp_close(&sock);
+}
+
+// 没连就发：send 返回 -1
+fn test_send_without_connect() {
+    let sock = tcp_create();
+    let n = tcp_send(&sock, "x");
+    expect_true(n < 0, "tcp_send on an unconnected socket returns -1");
+    tcp_close(&sock);
+}
+
+// 关掉之后还能立刻再连一个，说明 tcp_close 真的把 fd 收回去了
+fn test_reconnect_after_close(port: i32) {
+    let first = tcp_create();
+    expect_i32(tcp_connect(&first, "127.0.0.1", port), 0, "connect before close");
+    expect_str(tcp_recv(&first, 256), "HELLO\n", "greeting before close");
+    tcp_close(&first);
+
+    let second = tcp_create();
+    expect_i32(tcp_connect(&second, "127.0.0.1", port), 0, "connect after close");
+    expect_str(tcp_recv(&second, 256), "HELLO\n", "greeting after close");
+    tcp_close(&second);
+}
+
+expect_i32(net_init(), 0, "net_init");
+let port = test_port();
+test_connect_send_recv_close(port);
+test_connect_refused();
+test_send_without_connect();
+test_reconnect_after_close(port);
+net_cleanup();
+print("aero-net tests passed\n");

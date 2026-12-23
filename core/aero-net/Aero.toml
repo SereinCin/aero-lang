@@ -4,5 +4,7 @@ version = "1.1.0"
 edition = "2024"
 license = "MIT"
 
-[link]
-libs = ["ws2_32"]
+# POSIX socket 不用额外链接库，所以这里没有 [link]。
+# 换回 src/winsock.aero 在 Windows 上用时，记得加：
+# [link]
+# libs = ["ws2_32"]
