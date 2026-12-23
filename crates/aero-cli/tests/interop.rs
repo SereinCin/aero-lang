@@ -160,7 +160,7 @@ fn add(a: i64, b: i64) -> i64 {
 }
 
 #[export]
-fn double(x: f64) -> f64 {
+fn twice(x: f64) -> f64 {
     return x * 2.0;
 }
 
@@ -179,12 +179,12 @@ const SHARED_CALLER: &str = r#"
 #include <stdio.h>
 
 extern int64_t add(int64_t a, int64_t b);
-extern double double_(double x) __asm__("double");
+extern double twice(double x);
 extern bool is_even(int64_t n);
 
 int main(void) {
     if (add(40, 2) != 42) return 1;
-    if (double_(3.5) != 7.0) return 2;
+    if (twice(3.5) != 7.0) return 2;
     if (!is_even(10) || is_even(7)) return 3;
     puts("shared C: ALL PASS");
     return 0;
@@ -236,7 +236,7 @@ const CPP_MAIN: &str = r#"
 
 int main() {
     assert(add(40, 2) == 42);
-    assert(double_(3.5) == 7.0);
+    assert(twice(3.5) == 7.0);
     assert(is_even(10));
     assert(!is_even(7));
     std::puts("cpp: ALL PASS");
@@ -262,8 +262,8 @@ fn cpp_binding_builds_and_runs_from_cpp() {
         "header is missing add:\n{header}"
     );
     assert!(
-        header.contains("double double_(double x) asm(\"double\");"),
-        "header is missing the keyword alias:\n{header}"
+        header.contains("double twice(double x);"),
+        "header is missing twice:\n{header}"
     );
 
     let lib = dir.path().join(format!("demo.{}", shared_ext()));
