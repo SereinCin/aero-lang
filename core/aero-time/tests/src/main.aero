@@ -1,0 +1,72 @@
+// aero-time 的测试程序。
+//
+// 跑法（在 core/aero-time/tests 目录里）：
+//   aero run .
+// 或者编译成 exe 再跑：
+//   aero build . && ./target/aero/aero-time-tests.exe
+//
+// 断言失败会先打印一行 FAIL，然后 assert 中止，进程非 0 退出。
+
+fn expect_str(got: str, want: str, what: str) {
+    if (str_cmp(got, want) != 0) {
+        print("FAIL %s: want [%s], got [%s]\n", what, want, got);
+        assert(false);
+    }
+}
+
+// 秒数格式化的三个区间：秒、分、时
+fn test_format_duration() {
+    expect_str(format_duration(0), "0s", "zero seconds");
+    expect_str(format_duration(1), "1s", "one second");
+    expect_str(format_duration(59), "59s", "last second before a minute");
+    expect_str(format_duration(60), "1m 0s", "exactly one minute");
+    expect_str(format_duration(61), "1m 1s", "minute plus one");
+    expect_str(format_duration(3599), "59m 59s", "last second before an hour");
+    expect_str(format_duration(3600), "1h 0m 0s", "exactly one hour");
+    expect_str(format_duration(3661), "1h 1m 1s", "hour minute second");
+    expect_str(format_duration(86399), "23h 59m 59s", "one second before a day");
+    expect_str(format_duration(90000), "25h 0m 0s", "over a day stays in hours");
+}
+
+// 错误路径：负数不特殊处理，按原符号输出，至少不能崩
+fn test_format_duration_negative() {
+    expect_str(format_duration(-1), "-1s", "negative one");
+    expect_str(format_duration(-61), "-61s", "negative stays in seconds");
+}
+
+// 字节数：1024 进制，四档
+fn test_format_bytes() {
+    expect_str(format_bytes(0), "0 B", "zero bytes");
+    expect_str(format_bytes(1023), "1023 B", "last byte before KB");
+    expect_str(format_bytes(1024), "1 KB", "exactly one KB");
+    expect_str(format_bytes(1536), "1 KB", "KB truncates");
+    expect_str(format_bytes(1024 * 1024 - 1), "1023 KB", "last KB before MB");
+    expect_str(format_bytes(1024 * 1024), "1 MB", "exactly one MB");
+    expect_str(format_bytes(1024 * 1024 * 1024), "1 GB", "exactly one GB");
+    expect_str(format_bytes(4 * 1024 * 1024 * 1024), "4 GB", "four GB");
+}
+
+// 错误路径：负字节数同样原样带符号（负数一定小于 1024，所以停在 B）
+fn test_format_bytes_negative() {
+    expect_str(format_bytes(-1), "-1 B", "negative bytes");
+    expect_str(format_bytes(-2048), "-2048 B", "negative stays in bytes");
+}
+
+// 时间戳占位：一秒部分固定补 000，整数原样
+fn test_format_timestamp() {
+    expect_str(format_timestamp(0), "0.000", "epoch");
+    expect_str(format_timestamp(1700000000), "1700000000.000", "large timestamp");
+}
+
+// timestamp() 目前还是占位实现，返回 "now"
+fn test_timestamp_placeholder() {
+    expect_str(timestamp(), "now", "placeholder timestamp");
+}
+
+test_format_duration();
+test_format_duration_negative();
+test_format_bytes();
+test_format_bytes_negative();
+test_format_timestamp();
+test_timestamp_placeholder();
+print("aero-time tests passed\n");

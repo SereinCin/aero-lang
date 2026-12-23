@@ -1,0 +1,151 @@
+// aero-collections 的测试程序。
+//
+// 跑法（在 core/aero-collections/tests 目录里）：
+//   aero run .
+// 或者编译成 exe 再跑：
+//   aero build . && ./target/aero/aero-collections-tests.exe
+//
+// 注意：包的接口收 `&mut Stack` / `&mut Queue`，调用方要 `let mut` 再用
+// `&mut` 传进去，跟普通 `&` 不一样。
+//
+// 断言失败会先打印一行 FAIL，然后 assert 中止，进程非 0 退出。
+
+fn expect_i64(got: i64, want: i64, what: str) {
+    if (got != want) {
+        print("FAIL %s: want %lld, got %lld\n", what, want, got);
+        assert(false);
+    }
+}
+
+fn expect_true(cond: bool, what: str) {
+    if (!cond) {
+        print("FAIL %s\n", what);
+        assert(false);
+    }
+}
+
+// 入栈、看栈顶、出栈，顺序是后进先出
+fn test_stack_lifo() {
+    let mut s = stack_new();
+    expect_true(stack_is_empty(&mut s), "new stack is empty");
+    expect_i64(stack_len(&mut s), 0, "new stack length");
+
+    stack_push(&mut s, 10);
+    stack_push(&mut s, 20);
+    stack_push(&mut s, 30);
+    expect_i64(stack_len(&mut s), 3, "length after three pushes");
+    expect_i64(stack_peek(&mut s), 30, "peek sees last push");
+    // peek 不能把元素拿走
+    expect_i64(stack_len(&mut s), 3, "peek keeps length");
+
+    expect_i64(stack_pop(&mut s), 30, "pop 1");
+    expect_i64(stack_pop(&mut s), 20, "pop 2");
+    expect_i64(stack_peek(&mut s), 10, "peek after pops");
+    expect_i64(stack_pop(&mut s), 10, "pop 3");
+    expect_true(stack_is_empty(&mut s), "empty after popping everything");
+    expect_i64(stack_len(&mut s), 0, "length back to zero");
+}
+
+// 错误路径：空栈上 pop / peek 返回 0，不崩
+fn test_stack_underflow() {
+    let mut s = stack_new();
+    expect_i64(stack_pop(&mut s), 0, "pop on empty stack");
+    expect_i64(stack_peek(&mut s), 0, "peek on empty stack");
+    expect_i64(stack_len(&mut s), 0, "empty stack length stays 0");
+    // 下溢之后还能继续正常用
+    stack_push(&mut s, 7);
+    expect_i64(stack_pop(&mut s), 7, "push after underflow");
+}
+
+// 队列先进先出
+fn test_queue_fifo() {
+    let mut q = queue_new();
+    expect_true(queue_is_empty(&mut q), "new queue is empty");
+    expect_i64(queue_len(&mut q), 0, "new queue length");
+
+    queue_enqueue(&mut q, 1);
+    queue_enqueue(&mut q, 2);
+    queue_enqueue(&mut q, 3);
+    expect_i64(queue_len(&mut q), 3, "length after three enqueues");
+
+    expect_i64(queue_dequeue(&mut q), 1, "dequeue 1");
+    expect_i64(queue_dequeue(&mut q), 2, "dequeue 2");
+    expect_i64(queue_len(&mut q), 1, "length after two dequeues");
+    queue_enqueue(&mut q, 4);
+    expect_i64(queue_dequeue(&mut q), 3, "dequeue 3");
+    expect_i64(queue_dequeue(&mut q), 4, "dequeue 4");
+    expect_true(queue_is_empty(&mut q), "empty after draining");
+}
+
+// 错误路径：空队列 dequeue 返回 0，不崩
+fn test_queue_underflow() {
+    let mut q = queue_new();
+    expect_i64(queue_dequeue(&mut q), 0, "dequeue on empty queue");
+    expect_i64(queue_len(&mut q), 0, "empty queue length stays 0");
+    queue_enqueue(&mut q, 9);
+    expect_i64(queue_dequeue(&mut q), 9, "enqueue after underflow");
+}
+
+// 环形缓冲要真的绕过 64，头和尾都回头。
+// 循环里拿的是已有的 &mut 引用，不再取地址（调用方的 &mut 只能写一次）。
+fn fill_and_check(q: &mut Queue) {
+    let i = 0;
+    while (i < 64) {
+        queue_enqueue(q, i);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 64) {
+        expect_i64(queue_dequeue(q), i, "drain order");
+        i = i + 1;
+    }
+}
+
+fn test_queue_wraps() {
+    let mut q = queue_new();
+    fill_and_check(&mut q);
+    expect_true(queue_is_empty(&mut q), "queue empty after full drain");
+    // 头尾都绕回来了，再塞一轮
+    queue_enqueue(&mut q, 100);
+    queue_enqueue(&mut q, 101);
+    expect_i64(queue_dequeue(&mut q), 100, "after wrap dequeue 1");
+    expect_i64(queue_dequeue(&mut q), 101, "after wrap dequeue 2");
+}
+
+// 边进边出，head 和 tail 错开
+fn drain_three(q: &mut Queue) {
+    let v = 0;
+    let round = 0;
+    while (round < 5) {
+        let i = 0;
+        while (i < 3) {
+            queue_enqueue(q, v);
+            v = v + 1;
+            i = i + 1;
+        }
+        // 出去两个留一个，队列里始终有积压
+        expect_i64(queue_dequeue(q), round * 2, "interleaved first");
+        expect_i64(queue_dequeue(q), round * 2 + 1, "interleaved second");
+        round = round + 1;
+    }
+}
+
+fn test_queue_interleaved() {
+    let mut q = queue_new();
+    drain_three(&mut q);
+    expect_i64(queue_len(&mut q), 5, "interleaved leftover");
+    let i = 0;
+    while (i < 5) {
+        expect_i64(queue_dequeue(&mut q), i + 10, "interleaved leftover order");
+        i = i + 1;
+    }
+    expect_true(queue_is_empty(&mut q), "interleaved empty");
+}
+
+test_stack_lifo();
+test_stack_underflow();
+test_queue_fifo();
+test_queue_underflow();
+test_queue_wraps();
+test_queue_interleaved();
+print("aero-collections tests passed\n");
