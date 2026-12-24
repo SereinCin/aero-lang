@@ -46,14 +46,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # full_suite 只在 Linux 上开：完整 workspace 测试原来就在这里跑，
-          # 挪进矩阵以后不再多开一个 Ubuntu job 重复编 LLVM。
+          # full_suite 在 Linux 和 Windows 上开：完整 workspace 测试原来只在
+          # Linux 跑，Windows 上一直是盲区。macOS 的 arm64 机器这段时间排不上队，
+          # 先不动它。
           - name: linux-x64
             os: ubuntu-latest
             full_suite: "1"
           - name: windows-x64
             os: windows-latest
-            full_suite: "0"
+            full_suite: "1"
           - name: macos-arm64
             os: macos-15
             full_suite: "0"
@@ -131,18 +132,49 @@ jobs:
           location: C:\msys64
           update: false
           # gcc 带上了 binutils；objdump/dlltool 给 --pyext 生成 MinGW 导入库用。
+          # sqlite3/curl 是 core 包测试要链接的库，Linux 那边靠 apt 装，这里
+          # 用 UCRT64 的 -dev 包，链接名同样是 -lsqlite3 / -lcurl。
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-curl
           path-type: inherit
 
       - name: Put MinGW UCRT64 on PATH (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: bash
         run: |
           # 只加 ucrt64\bin，不加 C:\msys64\usr\bin：后者会往 PATH 里塞一套
           # MSYS 的 dll，python.org 的 Python 容易加载错。
-          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          #
+          # 前缀得自己找：setup-msys2 解包时多套了一层，实际落在
+          # C:\msys64\msys64\ucrt64，而镜像自带的 C:\msys64 里没有 ucrt64 的 gcc。
+          # 直接写死 C:\msys64\ucrt64 的话，gcc 会落到镜像的 C:\mingw64（15.2），
+          # 那份前缀里没有 sqlite3/curl。
+          prefix=""
+          for p in /c/msys64/ucrt64 /c/msys64/msys64/ucrt64 /c/tools/msys64/msys64/ucrt64; do
+            if [ -x "$p/bin/gcc.exe" ]; then prefix="$p"; break; fi
+          done
+          if [ -z "$prefix" ]; then
+            echo "::error::找不到 MSYS2 UCRT64 的 gcc"
+            find /c/msys64 -maxdepth 5 -name gcc.exe 2>/dev/null | head -5
+            exit 1
+          fi
+          win=$(cygpath -w "$prefix")
+          echo "UCRT64 prefix: $win"
+          # 前置成 Windows 形式的列表：aero.exe 这类原生进程只认这种。
+          echo "PATH=$win\\bin;$(cygpath -w -p "$PATH")" >> "$GITHUB_ENV"
+          # 万一 gcc 还是镜像那份，-L 默认只找它自己的前缀，这里补一条。
+          echo "LIBRARY_PATH=$win\\lib" >> "$GITHUB_ENV"
+
+      - name: Show which gcc the windows leg picked
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          command -v gcc || true
+          gcc --version 2>&1 | head -1 || true
+          ls "$(dirname "$(command -v gcc)")"/../lib/libsqlite3.a 2>&1 | head -2 || true
 
       - name: Set up Python (Windows)
         if: runner.os == 'Windows'
@@ -280,10 +312,13 @@ jobs:
           # 住就看不见了，那就成了“静默绿”。
           cargo test -p aero-cli --test interop -- --nocapture 2>&1 | tee -a ci-logs/interop.log
 
-      - name: Full test suite (Linux)
+      # 完整 workspace 测试，Linux 和 Windows 一个口径：都要全绿，缺工具链
+      # 不许跳过。以前 Windows 只跑 interop 那几个用例，aero-cli 的别的测试和
+      # 各个包的测试都没在这里跑过。
+      - name: Full test suite
         if: matrix.full_suite == '1'
         env:
-          AERO_REQUIRE_INTEROP: ${{ steps.probe.outputs.strict }}
+          AERO_REQUIRE_INTEROP: "1"
         run: cargo test --workspace
 
       # 审计：逐条核对每个要求的用例到底跑了没有。这一节是所有腿的最后一道
