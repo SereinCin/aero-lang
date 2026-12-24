@@ -132,9 +132,13 @@ jobs:
           location: C:\msys64
           update: false
           # gcc 带上了 binutils；objdump/dlltool 给 --pyext 生成 MinGW 导入库用。
+          # sqlite3/curl 是 core 包测试要链接的库，Linux 那边靠 apt 装，这里
+          # 用 UCRT64 的 -dev 包，链接名同样是 -lsqlite3 / -lcurl。
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-curl
           path-type: inherit
 
       - name: Put MinGW UCRT64 on PATH (Windows)
