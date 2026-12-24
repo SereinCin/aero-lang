@@ -156,6 +156,18 @@ jobs:
           # 必须是 Windows 形式的路径（$env:PATH 本身就是），写成 /c/msys64/... 的话
           # aero.exe 这类原生进程找不到 gcc。
           "PATH=C:\msys64\ucrt64\bin;$env:PATH" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # 镜像里那份 C:\mingw64 有时还是会被 gcc 选中，链接时 -L 只认它自己的
+          # 前缀。把 UCRT64 的 lib 目录塞进 LIBRARY_PATH，谁当 gcc 都能找到
+          # -lsqlite3 / -lcurl。
+          "LIBRARY_PATH=C:\msys64\ucrt64\lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Show which gcc the windows leg picked
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          command -v gcc
+          gcc --version | head -1
+          ls -l /c/msys64/ucrt64/bin/gcc.exe /c/msys64/ucrt64/lib/libsqlite3.a /c/msys64/ucrt64/lib/libcurl.a 2>&1 | head -4
 
       - name: Set up Python (Windows)
         if: runner.os == 'Windows'
