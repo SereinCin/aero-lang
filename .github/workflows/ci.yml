@@ -321,6 +321,12 @@ jobs:
           AERO_REQUIRE_INTEROP: "1"
         run: cargo test --workspace
 
+      # 包测试里的 SKIP 是 eprintln 打出来的，默认被 libtest 吞掉。Windows 上
+      # aero-regex 明确不支持，这里单独带 --nocapture 跑一遍，让原因留在日志里。
+      - name: Show why a package test skipped (Windows)
+        if: matrix.name == 'windows-x64'
+        run: cargo test -p aero-cli --test stdlib_packages -- --nocapture
+
       # 审计：逐条核对每个要求的用例到底跑了没有。这一节是所有腿的最后一道
       # 保险，避免“一个用例都没跑，job 却是绿的”。
       #
