@@ -46,14 +46,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # full_suite 只在 Linux 上开：完整 workspace 测试原来就在这里跑，
-          # 挪进矩阵以后不再多开一个 Ubuntu job 重复编 LLVM。
+          # full_suite 在 Linux 和 Windows 上开：完整 workspace 测试原来只在
+          # Linux 跑，Windows 上一直是盲区。macOS 的 arm64 机器这段时间排不上队，
+          # 先不动它。
           - name: linux-x64
             os: ubuntu-latest
             full_suite: "1"
           - name: windows-x64
             os: windows-latest
-            full_suite: "0"
+            full_suite: "1"
           - name: macos-arm64
             os: macos-15
             full_suite: "0"
@@ -280,10 +281,13 @@ jobs:
           # 住就看不见了，那就成了“静默绿”。
           cargo test -p aero-cli --test interop -- --nocapture 2>&1 | tee -a ci-logs/interop.log
 
-      - name: Full test suite (Linux)
+      # 完整 workspace 测试，Linux 和 Windows 一个口径：都要全绿，缺工具链
+      # 不许跳过。以前 Windows 只跑 interop 那几个用例，aero-cli 的别的测试和
+      # 各个包的测试都没在这里跑过。
+      - name: Full test suite
         if: matrix.full_suite == '1'
         env:
-          AERO_REQUIRE_INTEROP: ${{ steps.probe.outputs.strict }}
+          AERO_REQUIRE_INTEROP: "1"
         run: cargo test --workspace
 
       # 审计：逐条核对每个要求的用例到底跑了没有。这一节是所有腿的最后一道
