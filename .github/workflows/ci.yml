@@ -165,9 +165,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          command -v gcc
-          gcc --version | head -1
-          ls -l /c/msys64/ucrt64/bin/gcc.exe /c/msys64/ucrt64/lib/libsqlite3.a /c/msys64/ucrt64/lib/libcurl.a 2>&1 | head -4
+          command -v gcc || true
+          gcc --version 2>&1 | head -1 || true
+          echo "--- msys64 顶层 ---"
+          ls /c/msys64 2>&1 | head -5 || true
+          echo "--- gcc.exe 在哪 ---"
+          find /c/msys64 -maxdepth 4 -name 'gcc.exe' 2>/dev/null | head -3 || true
+          echo "--- sqlite/curl 导入库在哪 ---"
+          find /c/msys64 -maxdepth 5 -name 'libsqlite3.a' -o -maxdepth 5 -name 'libcurl.a' 2>/dev/null | head -4 || true
 
       - name: Set up Python (Windows)
         if: runner.os == 'Windows'
