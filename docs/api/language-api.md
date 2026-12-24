@@ -437,11 +437,17 @@ Linux 下带了 `MSG_NOSIGNAL`，连接断了只会拿到 -1 而不是进程被 
 `tcp_recv` 一次最多收 `bufsize` 字节，对端关连接和出错都返回空串，要区分就紧接着
 看 `tcp_last_error()`。
 
-Linux / macOS 走 POSIX socket，不需要 `[link] libs`。Windows 的 Winsock 实现
-留在包的 `src/winsock.aero`，用它的时候覆盖成 `src/lib.aero`，并在 `Aero.toml`
-里加回 `[link] libs = ["ws2_32"]`。两个文件的接口和行为保持一致。
+Linux / macOS 走 POSIX socket，不需要 `[link] libs`；Windows 走 Winsock，实现在
+包的 `src/lib.windows.aero`。语言还没有条件编译，所以按文件名区分：目标含
+`windows` 时包管理器取 `src/lib.<os>.aero`，否则取 `src/lib.aero`；链接参数同理，
+`Aero.toml` 里的 `[link.windows].libs = ["ws2_32"]` 只在 Windows 目标下生效，
+其余目标读 `[link.unix]`。两个文件的接口和行为保持一致。
 
 ### aero-regex（POSIX regex FFI，1.2.0）
+
+> Windows 暂不支持：MinGW 没有 POSIX 的 `regcomp` / `regexec` / `regfree`，
+> 这个包在 Windows 上链接会失败，`cargo test` 里对应的用例会跳过并打印原因。
+> 1.2.8 再补 Windows 实现，别把它当成可用功能。
 
 底层是 libc 的 `regcomp` / `regexec` / `regfree`，用 POSIX 扩展正则，
 所以 `. * + ? [ ] ^ $ | {m,n}` 都能用。`\d` / `\w` / `\s` 会在编译前翻成
