@@ -143,23 +143,30 @@ jobs:
 
       - name: Put MinGW UCRT64 on PATH (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: bash
         run: |
           # 只加 ucrt64\bin，不加 C:\msys64\usr\bin：后者会往 PATH 里塞一套
           # MSYS 的 dll，python.org 的 Python 容易加载错。
           #
-          # 这里必须写 GITHUB_ENV 的 PATH，不能用 GITHUB_PATH 追加：runner 镜像
-          # 自带一份 C:\mingw64，走 GITHUB_PATH 时它还是排在前面，gcc 就落在那份
-          # 15.2 上了，ucrt64 里装的 sqlite3/curl 一个都链接不到。前置到 PATH 才是
-          # 确定的：gcc/g++/objdump/dlltool 和 -lsqlite3/-lcurl 全部来自同一套 UCRT64。
-          #
-          # 必须是 Windows 形式的路径（$env:PATH 本身就是），写成 /c/msys64/... 的话
-          # aero.exe 这类原生进程找不到 gcc。
-          "PATH=C:\msys64\ucrt64\bin;$env:PATH" | Out-File -FilePath $env:GITHUB_ENV -Append
-          # 镜像里那份 C:\mingw64 有时还是会被 gcc 选中，链接时 -L 只认它自己的
-          # 前缀。把 UCRT64 的 lib 目录塞进 LIBRARY_PATH，谁当 gcc 都能找到
-          # -lsqlite3 / -lcurl。
-          "LIBRARY_PATH=C:\msys64\ucrt64\lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # 前缀得自己找：setup-msys2 解包时多套了一层，实际落在
+          # C:\msys64\msys64\ucrt64，而镜像自带的 C:\msys64 里没有 ucrt64 的 gcc。
+          # 直接写死 C:\msys64\ucrt64 的话，gcc 会落到镜像的 C:\mingw64（15.2），
+          # 那份前缀里没有 sqlite3/curl。
+          prefix=""
+          for p in /c/msys64/ucrt64 /c/msys64/msys64/ucrt64 /c/tools/msys64/msys64/ucrt64; do
+            if [ -x "$p/bin/gcc.exe" ]; then prefix="$p"; break; fi
+          done
+          if [ -z "$prefix" ]; then
+            echo "::error::找不到 MSYS2 UCRT64 的 gcc"
+            find /c/msys64 -maxdepth 5 -name gcc.exe 2>/dev/null | head -5
+            exit 1
+          fi
+          win=$(cygpath -w "$prefix")
+          echo "UCRT64 prefix: $win"
+          # 前置成 Windows 形式的列表：aero.exe 这类原生进程只认这种。
+          echo "PATH=$win\\bin;$(cygpath -w -p "$PATH")" >> "$GITHUB_ENV"
+          # 万一 gcc 还是镜像那份，-L 默认只找它自己的前缀，这里补一条。
+          echo "LIBRARY_PATH=$win\\lib" >> "$GITHUB_ENV"
 
       - name: Show which gcc the windows leg picked
         if: runner.os == 'Windows'
@@ -167,12 +174,7 @@ jobs:
         run: |
           command -v gcc || true
           gcc --version 2>&1 | head -1 || true
-          echo "--- msys64 顶层 ---"
-          ls /c/msys64 2>&1 | head -5 || true
-          echo "--- gcc.exe 在哪 ---"
-          find /c/msys64 -maxdepth 4 -name 'gcc.exe' 2>/dev/null | head -3 || true
-          echo "--- sqlite/curl 导入库在哪 ---"
-          find /c/msys64 -maxdepth 5 -name 'libsqlite3.a' -o -maxdepth 5 -name 'libcurl.a' 2>/dev/null | head -4 || true
+          ls "$(dirname "$(command -v gcc)")"/../lib/libsqlite3.a 2>&1 | head -2 || true
 
       - name: Set up Python (Windows)
         if: runner.os == 'Windows'
