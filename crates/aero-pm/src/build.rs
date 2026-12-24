@@ -21,14 +21,40 @@ fn resolve_and_lock(root: &std::path::Path) -> Result<Vec<CrateSource>, PmError>
     Ok(res.crates)
 }
 
+/// 目标平台对应的源码后缀：Windows 取 `src/lib.windows.aero`，其余取
+/// `src/lib.unix.aero`（没有这个文件就退回 `src/lib.aero`）。
+///
+/// 语言还没有条件编译，包管理器只认一个 `src/lib.aero`，所以同一个包想在两个
+/// 平台上各自调各自的系统接口时，只能把平台相关那份单独放一个文件。
+fn platform_tag(target: &str) -> &'static str {
+    if target.contains("windows") {
+        "windows"
+    } else {
+        "unix"
+    }
+}
+
+fn read_source_file(path: &std::path::Path) -> Result<String, PmError> {
+    std::fs::read_to_string(path)
+        .map_err(|e| PmError::new(format!("cannot read {}: {e}", path.display())))
+}
+
 /// Merge the dependency tree into a single source text.
-pub fn merge_source(crates: &[CrateSource]) -> Result<String, PmError> {
+pub fn merge_source(crates: &[CrateSource], target: &str) -> Result<String, PmError> {
+    let tag = platform_tag(target);
     let mut out = String::new();
     for cs in crates {
         if cs.is_root {
             continue;
         }
-        if let Some(lib) = &cs.lib_source {
+        // 平台专用的库优先：src/lib.<tag>.aero 存在就用它。
+        let per_os = cs.root.join("src").join(format!("lib.{tag}.aero"));
+        let lib = if per_os.exists() {
+            Some(read_source_file(&per_os)?)
+        } else {
+            cs.lib_source.clone()
+        };
+        if let Some(lib) = &lib {
             reject_top_level_stmts(cs, lib)?;
             out.push_str(&format!("// ===== dependency library: {} =====\n", cs.name));
             out.push_str(lib);
@@ -80,8 +106,14 @@ fn reject_top_level_stmts(cs: &CrateSource, lib: &str) -> Result<(), PmError> {
 }
 
 pub fn build_source(root: &std::path::Path) -> Result<String, PmError> {
+    build_source_for_target(root, aero_ir::aot::host_target_triple())
+}
+
+/// [`build_source`] for an explicit target triple, so `src/lib.<os>.aero` picks
+/// the right file for cross builds too.
+pub fn build_source_for_target(root: &std::path::Path, target: &str) -> Result<String, PmError> {
     let crates = resolve_and_lock(root)?;
-    merge_source(&crates)
+    merge_source(&crates, target)
 }
 
 /// Resolve from the root directory and merge; returns the merged source.
@@ -92,15 +124,27 @@ pub fn build_package(root: &std::path::Path) -> Result<(), PmError> {
 
 /// Collect the deduplicated `[link]` config (libs + lib paths) across every crate
 /// in the resolved dependency tree.
-fn collect_link_config(crates: &[CrateSource]) -> Result<(Vec<String>, Vec<String>), PmError> {
+fn collect_link_config(crates: &[CrateSource], target: &str) -> Result<(Vec<String>, Vec<String>), PmError> {
     let mut libs: Vec<String> = Vec::new();
     let mut lib_paths: Vec<String> = Vec::new();
     for cs in crates {
         let m = load_manifest(&cs.root)?;
-        for l in &m.link_libs {
+        let mut push = |l: &String| {
             if !libs.contains(l) {
                 libs.push(l.clone());
             }
+        };
+        for l in &m.link_libs {
+            push(l);
+        }
+        // [link.windows] / [link.unix]：只按目标挑一组。
+        let per_os = if target.contains("windows") {
+            &m.link_libs_windows
+        } else {
+            &m.link_libs_unix
+        };
+        for l in per_os {
+            push(l);
         }
         for p in &m.link_paths {
             // Relative lib_paths are resolved against the crate's own root, so a
@@ -140,8 +184,8 @@ fn resolve_link_path(crate_root: &Path, p: &str) -> String {
 /// Compile the package to a standalone executable (AOT): resolve -> merge -> LLVM IR -> link.
 pub fn compile_package(root: &std::path::Path, out_exe: &std::path::Path, target: &str) -> Result<(), PmError> {
     let crates = resolve_and_lock(root)?;
-    let merged = merge_source(&crates)?;
-    let (libs, lib_paths) = collect_link_config(&crates)?;
+    let merged = merge_source(&crates, target)?;
+    let (libs, lib_paths) = collect_link_config(&crates, target)?;
     aero_ir::aot::compile_to_exe_linked(&merged, out_exe, &libs, &lib_paths, aero_ir::aot::OptLevel::default(), target, &[], None)
         .map_err(|e| PmError::new(e.to_string()))
 }
@@ -149,8 +193,9 @@ pub fn compile_package(root: &std::path::Path, out_exe: &std::path::Path, target
 /// Link config (the `[link]` section) merges declarations from the root package and all deps.
 pub fn run_package(root: &std::path::Path) -> Result<(), PmError> {
     let crates = resolve_and_lock(root)?;
-    let merged = merge_source(&crates)?;
-    let (libs, lib_paths) = collect_link_config(&crates)?;
+    let target = aero_ir::aot::host_target_triple();
+    let merged = merge_source(&crates, target)?;
+    let (libs, lib_paths) = collect_link_config(&crates, target)?;
     if libs.is_empty() && lib_paths.is_empty() {
         // Pure package: run via the in-process JIT.
         return aero_ir::run_source(&merged).map_err(|e| PmError::new(e.to_string()));
@@ -217,6 +262,27 @@ mod tests {
         } else {
             std::fs::write(dir.join("src").join("main.aero"), "print(1);\n").unwrap();
         }
+    }
+
+    #[test]
+    fn merge_picks_the_os_specific_library() {
+        let d = tmpdir("per_os");
+        write_pkg(&d.join("liba"), "liba", &[]);
+        std::fs::write(
+            d.join("liba").join("src").join("lib.windows.aero"),
+            "fn from_windows() -> i64 { return 2; }\n",
+        )
+        .unwrap();
+        write_pkg(&d.join("app"), "app", &[("liba", "../liba")]);
+
+        let unix = build_source_for_target(&d.join("app"), "x86_64-unknown-linux-gnu").unwrap();
+        assert!(unix.contains("lib_fn"), "{unix}");
+        assert!(!unix.contains("from_windows"), "{unix}");
+
+        let win = build_source_for_target(&d.join("app"), "x86_64-pc-windows-msvc").unwrap();
+        assert!(win.contains("from_windows"), "{win}");
+        assert!(!win.contains("lib_fn"), "{win}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

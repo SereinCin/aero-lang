@@ -1,17 +1,9 @@
 // aero-net 的 Windows 版，走 Winsock2，跟 src/lib.aero（POSIX 那份）接口和行为
 // 一一对应，哪边改了记得同步另一边。
 //
-// 这个文件不会被包管理器编译：它只认 src/lib.aero。在 Windows 上用时把这份
-// 覆盖过去，再把 Aero.toml 里的 ws2_32 加回来：
-//
-//   copy src\winsock.aero src\lib.aero
-//
-//   [link]
-//   libs = ["ws2_32"]
-//
-// sockaddr_in 还是手工拼，没有结构体布局控制。16 字节按 4 个 i32 拼：
-// 第 0 个 i32 = AF_INET | 端口（大端）<< 16，第 1 个 i32 = inet_addr 给的
-// 网络序地址，后两个补零。
+// 语言还没有条件编译，所以靠文件名区分：目标是 windows triple 时，包管理器
+// 用这份 src/lib.windows.aero，其余目标用 src/lib.aero。链接参数也一样，
+// Aero.toml 里的 [link.windows].libs = ["ws2_32"] 只在 Windows 目标下才加。
 
 extern "C" fn WSAStartup(wVersionRequested: i32, lpWSAData: *i32) -> i32;
 extern "C" fn WSACleanup() -> i32;
