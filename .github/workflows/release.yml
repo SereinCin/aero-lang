@@ -17,7 +17,7 @@ on:
       tag:
         description: "Release tag to (re)compute SHA256SUMS for (defaults to the checked-in version)"
         required: false
-        default: "v1.2.6"
+        default: "v1.2.7"
 
 permissions:
   contents: write

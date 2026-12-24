@@ -1,8 +1,8 @@
-; Aero 1.2.6 — Windows Installer
+; Aero 1.2.7 — Windows Installer
 ; InnoSetup script. Build: ISCC Aero.iss
 
 #define MyAppName "Aero"
-#define MyAppVersion "1.2.6"
+#define MyAppVersion "1.2.7"
 #define MyAppPublisher "Aero Project"
 #define MyAppURL "https://github.com/SereinCin/aero-lang"
 #define MyAppExeName "aero.exe"

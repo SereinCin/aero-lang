@@ -1,6 +1,6 @@
 # ============================================================
 #  Aero Programming Language — Docker official image
-#  Build:   docker build -t aero-lang/aero:v1.2.6 .
+#  Build:   docker build -t aero-lang/aero:v1.2.7 .
 #  Run:     docker run --rm -v $(pwd):/workspace aero-lang/aero run hello.aero
 #  Shell:   docker run --rm -it aero-lang/aero
 # ============================================================
@@ -10,7 +10,7 @@
 # 会盯着它；CI 构建时用 build-arg AERO_VERSION=github.ref_name 覆盖。
 # 放在第一个 FROM 之前声明，后面每个 stage 再 ARG 一次就能沿用默认值，
 # 这样下载地址、LABEL 和镜像 tag 用的是同一个数。
-ARG AERO_VERSION=v1.2.6
+ARG AERO_VERSION=v1.2.7
 
 FROM ubuntu:22.04 AS builder
 

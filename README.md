@@ -6,7 +6,7 @@ It looks like Python — no `fn main`, top-level statements — and compiles thr
 LLVM to native code. The output can be a standalone executable, a C shared
 library, or a Python C extension you can `pip install`.
 
-[中文文档](https://serein.ren/cn/aero/docs/) · [README 中文版](README.zh-CN.md) · Current release: **1.2.6**
+[中文文档](https://serein.ren/cn/aero/docs/) · [README 中文版](README.zh-CN.md) · Current release: **1.2.7**
 
 [![release](https://img.shields.io/github/v/release/SereinCin/aero-lang?label=release)](https://github.com/SereinCin/aero-lang/releases)
 [![license](https://img.shields.io/github/license/SereinCin/aero-lang)](LICENSE)
@@ -57,7 +57,7 @@ Written up front so you don't spend two hours debugging first:
 
 ## Install
 
-**Windows** — grab `aero-v1.2.6-windows-x86_64.zip`, extract, run `install.bat`,
+**Windows** — grab `aero-v1.2.7-windows-x86_64.zip`, extract, run `install.bat`,
 then open a **new** terminal:
 
 ```console
@@ -67,14 +67,14 @@ aero --version
 **Linux**
 
 ```bash
-curl -sSL https://github.com/SereinCin/aero-lang/releases/download/v1.2.6/install_linux.sh | sh
+curl -sSL https://github.com/SereinCin/aero-lang/releases/download/v1.2.7/install_linux.sh | sh
 aero --version
 ```
 
 **macOS**
 
 ```bash
-curl -sSL https://github.com/SereinCin/aero-lang/releases/download/v1.2.6/install_macos.sh | sh
+curl -sSL https://github.com/SereinCin/aero-lang/releases/download/v1.2.7/install_macos.sh | sh
 aero --version
 ```
 
@@ -94,7 +94,7 @@ scripts/install_linux.sh --binary target/release/aero   # into ~/.aero, adds PAT
 scripts/smoke_linux.sh                                  # --version, run, build
 ```
 
-`smoke_linux.sh` also takes `--package aero-v1.2.6-linux-x86_64.tar.gz` to test
+`smoke_linux.sh` also takes `--package aero-v1.2.7-linux-x86_64.tar.gz` to test
 a release tarball instead of a local build. It needs gcc and binutils: `aero run`
 and `aero build` both finish by driving gcc, while LLVM 22 is already inside the
 `aero` binary.

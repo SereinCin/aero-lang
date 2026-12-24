@@ -1,5 +1,5 @@
 @echo off
-title Aero 1.2.6 Uninstaller
+title Aero 1.2.7 Uninstaller
 
 set "DIR=%~dp0"
 REM install.bat stores the path without a trailing backslash, so strip it here
@@ -8,7 +8,7 @@ set "DIR=%DIR:~0,-1%"
 
 echo.
 echo ============================================
-echo   Aero 1.2.6 Uninstaller
+echo   Aero 1.2.7 Uninstaller
 echo ============================================
 echo.
 echo Removing Aero from PATH...

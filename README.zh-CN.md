@@ -52,7 +52,7 @@ Aero 现在能做的事很窄：**把一段数值代码变成很小的原生库�
 
 ## Install
 
-**Windows** — 下 `aero-v1.2.6-windows-x86_64.zip`，解压，双击 `install.bat`，
+**Windows** — 下 `aero-v1.2.7-windows-x86_64.zip`，解压，双击 `install.bat`，
 然后**新开一个** cmd 窗口：
 
 ```console
@@ -62,14 +62,14 @@ aero --version
 **Linux**
 
 ```bash
-curl -sSL https://github.com/SereinCin/aero-lang/releases/download/v1.2.6/install_linux.sh | sh
+curl -sSL https://github.com/SereinCin/aero-lang/releases/download/v1.2.7/install_linux.sh | sh
 aero --version
 ```
 
 **macOS**
 
 ```bash
-curl -sSL https://github.com/SereinCin/aero-lang/releases/download/v1.2.6/install_macos.sh | sh
+curl -sSL https://github.com/SereinCin/aero-lang/releases/download/v1.2.7/install_macos.sh | sh
 aero --version
 ```
 
@@ -88,7 +88,7 @@ scripts/install_linux.sh --binary target/release/aero   # 装到 ~/.aero 并写 
 scripts/smoke_linux.sh                                  # --version / run / build
 ```
 
-`smoke_linux.sh` 也接受 `--package aero-v1.2.6-linux-x86_64.tar.gz`，直接测 release 包。
+`smoke_linux.sh` 也接受 `--package aero-v1.2.7-linux-x86_64.tar.gz`，直接测 release 包。
 它要 gcc 和 binutils：`aero run`、`aero build` 最后都靠 gcc 链接，LLVM 22 已经在二进制里。
 
 ## 现在能用的
