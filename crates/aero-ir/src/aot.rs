@@ -437,6 +437,18 @@ fn host_can_link_target(target: &str) -> Result<(), AeroError> {
     })
 }
 
+/// Install name for a Mach-O shared library: `@rpath/<file name>`.
+///
+/// 链接发生在临时目录里，不改的话 ld 会把那个绝对路径写进 `LC_ID_DYLIB`，
+/// 目录一删，调用方运行时就找不到库了。
+fn darwin_install_name(out_path: &Path) -> String {
+    let name = out_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "aero_out.dylib".to_string());
+    format!("@rpath/{name}")
+}
+
 /// Link an object file into an executable (or shared library) with the system linker.
 ///
 /// The linker is chosen via the `AERO_LINKER` env var, defaulting to `gcc` for
@@ -487,6 +499,11 @@ fn link(
             // Darwin/clang uses `-dynamiclib` for shared libraries; `-shared`
             // is a GNU-ld flag that clang rejects on Apple platforms.
             cmd.arg("-dynamiclib");
+            // 默认的 install name 就是 `-o` 给的路径。我们是在临时目录里链接的，
+            // 那个目录构建完就删掉，于是调用方一跑就是
+            // `dyld: Library not loaded: .../aero_link_1234/demo.dylib`。
+            // 改成 @rpath/<文件名>，让调用方的 -rpath 去找挨着它的那份 dylib。
+            cmd.arg(format!("-Wl,-install_name,{}", darwin_install_name(out_path)));
         } else {
             cmd.arg("-shared");
         }
@@ -852,6 +869,19 @@ mod tests {
         // Invalid source should error in compile_pipeline (with a phase name), not panic
         let err = crate::compile_pipeline(&context, "let x = ;").unwrap_err();
         assert!(!err.msg.is_empty());
+    }
+
+    #[test]
+    fn darwin_install_name_is_rpath_relative() {
+        // 链接发生在临时目录里，install name 不能写成那个绝对路径。
+        assert_eq!(
+            darwin_install_name(Path::new("/var/folders/x/aero_link_42/demo.dylib")),
+            "@rpath/demo.dylib"
+        );
+        assert_eq!(
+            darwin_install_name(Path::new("py_bind.so")),
+            "@rpath/py_bind.so"
+        );
     }
 
     #[test]
