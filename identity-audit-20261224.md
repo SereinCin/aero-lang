@@ -21,16 +21,16 @@ SereinCin <263711808+SereinCin@users.noreply.github.com>
 
 ## 结果
 
-| 项目 | aero-lang | aero-book |
-| --- | --- | --- |
-| 改写前 main | `af946581f70828546c0ebc142cebbf91789b2989` | `3fdfed948a35bf01f2b891faaee3c57fe1f9d8fa` |
-| 改写后 main | `8e088c64a112f56a1586bb7ac5bdd1fade49c62d` | `deda4388b874147b0783f9aa1cf577e3b1ebc08b` |
-| 根树是否一致 | 一致（`e112957`） | 一致（`be6706c`） |
-| 含 TRAE 身份的 commit | 76（main 历史 64，已删除分支独有 12） | 1 |
-| 重建 tag | `v1.2.7` → `03d6efc`，指向 `8e088c6`，tagger 已改为用户身份 | — |
-| 删除分支 | 26 个（18 个 `1.2.7/*` + 8 个 `trae/agent-*`） | 2 个（`1.2.7/docs`、`trae/agent-57f80d67`） |
+| 项目 | aero-lang | aero-book | AeroOS |
+| --- | --- | --- | --- |
+| 改写前 main | `af946581f70828546c0ebc142cebbf91789b2989` | `3fdfed948a35bf01f2b891faaee3c57fe1f9d8fa` | `c22e28567c45dbd9cc802bef63dc01ff932782bc` |
+| 改写后 main | `8e088c64a112f56a1586bb7ac5bdd1fade49c62d` | `deda4388b874147b0783f9aa1cf577e3b1ebc08b` | `ca3b6734471364643fe822fed5cfdc5553866df2` |
+| 根树是否一致 | 一致（`e112957`） | 一致（`be6706c`） | 一致（`c5f8f18`） |
+| 改写 commit 数 | 76（main 历史 64，已删除分支独有 12） | 1 | 3 |
+| 重建 tag | `v1.2.7` → `03d6efc`，指向 `8e088c6`，tagger 已改为用户身份 | — | 轻量 tag `26R1` 重指 `78ee3e8` |
+| 删除分支 | 26 个（18 个 `1.2.7/*` + 8 个 `trae/agent-*`） | 2 个（`1.2.7/docs`、`trae/agent-57f80d67`） | 2 个 `trae/agent-*` |
 
-所有改写都只动 author / committer 的姓名与邮箱，提交说明与作者时间、提交时间逐条保留；根树与父关系未变，代码内容零改动。
+所有改写都只动 author / committer 的姓名与邮箱，提交说明与作者时间、提交时间逐条保留；根树与父关系未变，代码内容零改动。三个仓库都没有 `Co-authored-by`、`Signed-off-by` 之类的 trailer，msg-filter 跑过一遍确认没有可删的行。
 
 备份（可完整还原改写前的所有 refs）：
 
@@ -130,17 +130,47 @@ SereinCin <263711808+SereinCin@users.noreply.github.com>
 | --- | --- | --- | --- | --- | --- | --- |
 | 3fdfed9 | deda438 | 2026-12-20 | SereinCin <sereincin@users.noreply.github.com> | trae-solo-agent [origin=trae_team] <solo-agent@trae.ai> | committer | cover for, const fn, union and pub, and bring the book onto 1.2.7 |
 
+## S3r3in
+
+contributors 里的 `S3r3IN` 对应 GitHub 账号 `Serein`（`id = 1193202`，账号名显示为 `s3r3in`），它的提交邮箱是旧式 `serein@users.noreply.github.com`。三个仓库里只有 AeroOS 用到这个邮箱，共 2 个 commit，已连同它们的父子链一起映射到 `SereinCin`。另有一个 id `77938425` 的 `S3R3IN` 账号，在三个仓库里没有任何提交。
+
+AeroOS 改写的 3 个 commit：
+
+| old | new | date | author (before) | committer (before) | subject |
+| --- | --- | --- | --- | --- | --- |
+| c22e285 | ca3b673 | 2026-10-05 | SereinCin <serein@users.noreply.github.com> | SereinCin <serein@users.noreply.github.com> | docs: add AI-training framing; rename history timeline to 'History & Training Log' |
+| 5c1fe03 | c2a8bd7 | 2026-10-05 | SereinCin <serein@users.noreply.github.com> | SereinCin <serein@users.noreply.github.com> | docs: update AI collaboration ratio to 55% |
+| 302cb7b | （branch deleted） | 2026-12-24 | traeagent <traeagent@users.noreply.github.com> | trae-solo-agent <solo-agent@trae.ai> | feat: update workspace |
+
 ## 保留但未改的身份
 
 这些是用户本人或历史协作者，按要求不动：
 
 - `Serein <263711808+user@users.noreply.github.com>`、`SereinCin <serein@aeroos.dev>`、`SereinCin <SereinCin@users.noreply.github.com>`、`SereinCin <sereincin@users.noreply.github.com>`
-- `SereinStudio-CN <3903822245@qq.com>`、`SereinTeam <SereinTeam.hk@outlook.com>`、`SereinTeam <3903822245@qq.com>`、`AeroStudio-CN <team@aerostudio.dev>`
+- `SereinStudio-CN <3903822245@qq.com>`、`SereinTeam <SereinTeam.hk@outlook.com>`、`SereinTeam <3903822245@qq.com>`、`AeroStudio-CN <team@aerostudio.dev>`、`AeroStudio-CN <studio@aeroos.dev>`
 - `Ay_Xy <ay_xy@contributors.dev>`（外部贡献者）
 - `Aero Bot <aero-bot@example.com>`、`GitHub <noreply@github.com>`（合并提交）
 
+## 协作者与 contributors
+
+三个仓库的 collaborator 只有 `SereinCin` 一个（`affiliation=all` 也是），S3r3in 从来不是协作者，所以没有需要移除的权限。
+
+改写后 API 实际返回：
+
+| 仓库 | contributors |
+| --- | --- |
+| aero-lang | SereinCin 99 |
+| aero-book | SereinCin 24 |
+| AeroOS | Serein 2（GitHub 缓存，最多 24 小时；该账号已无对应提交） |
+
 ## Release
 
-`v1.2.7` Release 未删除，9 个产物齐全，`target_commitish` 仍是 `main`，tag 已指向新 commit `8e088c6`。
+`v1.2.7` Release 未删除，9 个产物齐全，`target_commitish` 仍是 `main`，tag 已指向新 commit `8e088c6`。tag 变更后 release 工作流重跑了一遍，四条构建腿、checksums、docker 全部 success，产物已按新 tag 重新生成。
 
 Release 作者是 `github-actions[bot]`（Bot 类型），不是个人账号。GitHub 的 Release 作者取创建它的 token 身份，无法改成用户本人；这不影响 commit 与 tag 的署名。
+
+## 清不掉的残留
+
+- `aero-lang` 的 `refs/pull/2/head`、`refs/pull/3/head`、`refs/pull/4/head`、`refs/pull/5/head` 仍指向改写前的 commit。这些 ref 是 GitHub 为已合并 PR 保留的只读引用，git 推不上去也删不掉，PR 页面的 Commits 列表因此还能看到旧署名。
+- 旧 commit 对象在 GitHub 侧仍然可按 SHA 访问，直到 GitHub 自己回收。要彻底清掉这两项只能开 support ticket。
+
