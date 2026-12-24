@@ -11,9 +11,8 @@
 //   tcp_recv               返回收到的内容，对端关连接或出错返回空串
 //   tcp_close              关掉
 //
-// Windows 那份 Winsock 实现原样留在 src/winsock.aero。包管理器只认
-// src/lib.aero，所以在 Windows 上用的时候把 winsock.aero 覆盖过来，再把
-// Aero.toml 里的 [link] libs 补回 ws2_32 就行。
+// Windows 那份 Winsock 实现在 src/lib.windows.aero：目标是 windows triple 时
+// 包管理器用那一份，[link.windows].libs = ["ws2_32"] 也只在 Windows 下加。
 //
 // sockaddr_in 还是手工拼，没有结构体布局控制。16 字节按 4 个 i32 拼：
 // 第 0 个 i32 = AF_INET | 端口（大端）<< 16，第 1 个 i32 = inet_addr 给的

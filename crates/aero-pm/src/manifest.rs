@@ -150,6 +150,10 @@ pub struct Manifest {
     pub link_libs: Vec<String>,
     /// Link library search paths from `[link]` (passed to the linker as `-L<path>`).
     pub link_paths: Vec<String>,
+    /// Link library names from `[link.windows]`, only used when targeting Windows.
+    pub link_libs_windows: Vec<String>,
+    /// Link library names from `[link.unix]`, used for every non-Windows target.
+    pub link_libs_unix: Vec<String>,
 }
 
 /// Parse `Aero.toml` text.
@@ -241,6 +245,8 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, ManifestError> {
     // Extract [link]: FFI link configuration (Campaign 5)
     let mut link_libs = Vec::new();
     let mut link_paths = Vec::new();
+    let mut link_libs_windows = Vec::new();
+    let mut link_libs_unix = Vec::new();
     if let Some(link_tbl) = toml.get("link") {
         let link_tbl = link_tbl.as_table().ok_or_else(|| ManifestError {
             line: 0,
@@ -253,6 +259,27 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, ManifestError> {
         if let Some(v) = link_tbl.get("lib_paths") {
             link_paths = str_array(v, "`[link].lib_paths` must be a string array (e.g. lib_paths = [\"C:/libs\"])")?;
         }
+        // 同一个包要同时支持两个平台、又不想让调用方自己补 -l 的时候用：
+        //   [link.windows]
+        //   libs = ["ws2_32"]
+        //   [link.unix]
+        //   libs = []
+        // windows 只在目标含 windows 时生效，unix 用于其余所有目标。
+        for (key, slot) in [("windows", &mut link_libs_windows), ("unix", &mut link_libs_unix)] {
+            if let Some(sub) = link_tbl.get(key) {
+                let sub = sub.as_table().ok_or_else(|| ManifestError {
+                    line: 0,
+                    col: 0,
+                    msg: format!("`[link.{key}]` must be a table"),
+                })?;
+                if let Some(v) = sub.get("libs") {
+                    *slot = str_array(
+                        v,
+                        &format!("`[link.{key}].libs` must be a string array (e.g. libs = [\"ws2_32\"])"),
+                    )?;
+                }
+            }
+        }
     }
 
     Ok(Manifest {
@@ -262,6 +289,8 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, ManifestError> {
         deps,
         link_libs,
         link_paths,
+        link_libs_windows,
+        link_libs_unix,
     })
 }
 
@@ -849,5 +878,21 @@ mod tests {
         let err = add_path_dependency(&dir, "libx", "deps/libx").unwrap_err();
         assert!(err.msg.contains("already declared"), "got: {}", err.msg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod link_os_tests {
+    use super::*;
+
+    #[test]
+    fn link_tables_for_each_os_are_parsed() {
+        let m = parse_manifest(
+            "[package]\nname = \"net\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\n[link]\nlibs = [\"m\"]\n\n[link.windows]\nlibs = [\"ws2_32\"]\n",
+        )
+        .unwrap();
+        assert_eq!(m.link_libs, vec!["m".to_string()]);
+        assert_eq!(m.link_libs_windows, vec!["ws2_32".to_string()]);
+        assert!(m.link_libs_unix.is_empty());
     }
 }
