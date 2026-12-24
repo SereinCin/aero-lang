@@ -143,7 +143,7 @@ jobs:
 
       - name: Put MinGW UCRT64 on PATH (Windows)
         if: runner.os == 'Windows'
-        shell: bash
+        shell: pwsh
         run: |
           # 只加 ucrt64\bin，不加 C:\msys64\usr\bin：后者会往 PATH 里塞一套
           # MSYS 的 dll，python.org 的 Python 容易加载错。
@@ -152,7 +152,10 @@ jobs:
           # 自带一份 C:\mingw64，走 GITHUB_PATH 时它还是排在前面，gcc 就落在那份
           # 15.2 上了，ucrt64 里装的 sqlite3/curl 一个都链接不到。前置到 PATH 才是
           # 确定的：gcc/g++/objdump/dlltool 和 -lsqlite3/-lcurl 全部来自同一套 UCRT64。
-          echo "PATH=/c/msys64/ucrt64/bin:$PATH" >> "$GITHUB_ENV"
+          #
+          # 必须是 Windows 形式的路径（$env:PATH 本身就是），写成 /c/msys64/... 的话
+          # aero.exe 这类原生进程找不到 gcc。
+          "PATH=C:\msys64\ucrt64\bin;$env:PATH" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Set up Python (Windows)
         if: runner.os == 'Windows'
